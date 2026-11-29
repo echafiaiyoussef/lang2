@@ -1364,9 +1364,22 @@ const App: React.FC = () => {
     }
   }, [twilioConfig, orders, session]);
 
-  // Initial and periodic WhatsApp Bot status check & cloud settings sync
+  // Initial and periodic WhatsApp Bot status check & cloud settings sync (scoped per tenant)
   useEffect(() => {
     let isMounted = true;
+    if (!session?.user?.id) {
+      setWhatsAppBotStatus({
+        isConnected: false,
+        isConnecting: false,
+        qrCodeDataUrl: null,
+        userPhone: null,
+        userName: null,
+        error: null,
+        lastConnectedAt: null,
+      });
+      return;
+    }
+
     const checkBotStatus = async () => {
       if (typeof document !== 'undefined' && document.hidden) return;
       try {
@@ -1377,13 +1390,16 @@ const App: React.FC = () => {
     checkBotStatus();
     const interval = setInterval(checkBotStatus, 30000);
 
-    // Sync cloud auto-send setting across devices
+    // Sync cloud auto-send setting across devices (scoped per laundry_id)
     const syncAutoSend = async () => {
       try {
+        const tenantKey = userProfile?.laundry_id
+          ? `laundry_whatsapp_bot_auto_send_${userProfile.laundry_id}`
+          : 'laundry_whatsapp_bot_auto_send';
         const { data } = await supabase
           .from('settings')
           .select('value')
-          .eq('key', 'laundry_whatsapp_bot_auto_send')
+          .eq('key', tenantKey)
           .maybeSingle();
         if (isMounted && data && data.value && typeof data.value.enabled === 'boolean') {
           setWhatsAppBotAutoSend(data.value.enabled);
@@ -1397,7 +1413,7 @@ const App: React.FC = () => {
       isMounted = false;
       clearInterval(interval);
     };
-  }, []);
+  }, [session?.user?.id, userProfile?.laundry_id]);
 
   // Auto dismiss toast notifications after 6 seconds
   useEffect(() => {
@@ -9921,9 +9937,13 @@ const App: React.FC = () => {
                           localStorage.setItem('laundry_whatsapp_bot_auto_send', val ? 'true' : 'false');
                           (async () => {
                             try {
+                              const tenantKey = userProfile?.laundry_id
+                                ? `laundry_whatsapp_bot_auto_send_${userProfile.laundry_id}`
+                                : 'laundry_whatsapp_bot_auto_send';
                               await supabase.from('settings').upsert({
-                                key: 'laundry_whatsapp_bot_auto_send',
+                                key: tenantKey,
                                 value: { enabled: val },
+                                laundry_id: userProfile?.laundry_id || null,
                                 updated_at: new Date().toISOString()
                               }, { onConflict: 'key' });
                             } catch (e) {}
@@ -13942,6 +13962,7 @@ const App: React.FC = () => {
         isOpen={showWhatsAppBotModal}
         onClose={() => setShowWhatsAppBotModal(false)}
         onStatusChange={(status) => setWhatsAppBotStatus(status)}
+        laundryId={userProfile?.laundry_id || undefined}
       />
 
       {/* QR Code Scanner Modal for Fast Order Pickup & WhatsApp Alert */}

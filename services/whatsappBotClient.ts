@@ -1,3 +1,5 @@
+import { getAuthHeaders } from '../supabase';
+
 export interface WhatsAppBotStatus {
   isConnected: boolean;
   isConnecting: boolean;
@@ -10,7 +12,10 @@ export interface WhatsAppBotStatus {
 
 export async function getWhatsAppBotStatus(): Promise<WhatsAppBotStatus> {
   try {
-    const res = await fetch('/api/whatsapp/status');
+    const res = await fetch('/api/whatsapp/status', {
+      credentials: 'include',
+      headers: getAuthHeaders(),
+    });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.json();
   } catch (err: any) {
@@ -30,7 +35,8 @@ export async function connectWhatsAppBot(forceRefresh = false): Promise<WhatsApp
   try {
     const res = await fetch('/api/whatsapp/connect', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      headers: getAuthHeaders(),
       body: JSON.stringify({ forceRefresh }),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -50,7 +56,11 @@ export async function connectWhatsAppBot(forceRefresh = false): Promise<WhatsApp
 
 export async function disconnectWhatsAppBot(): Promise<WhatsAppBotStatus> {
   try {
-    const res = await fetch('/api/whatsapp/disconnect', { method: 'POST' });
+    const res = await fetch('/api/whatsapp/disconnect', {
+      method: 'POST',
+      credentials: 'include',
+      headers: getAuthHeaders(),
+    });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.json();
   } catch (err: any) {
@@ -75,7 +85,8 @@ export async function sendWhatsAppBotMessage(params: {
   try {
     const res = await fetch('/api/whatsapp/send', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      headers: getAuthHeaders(),
       body: JSON.stringify(params),
     });
     return await res.json();

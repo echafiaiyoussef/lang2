@@ -152,7 +152,7 @@ function hasValidCsrfHeader(req: Request): boolean {
   return false;
 }
 
-async function resolveSessionUser(req: Request): Promise<AuthSessionUser | null> {
+export async function resolveSessionUser(req: Request): Promise<AuthSessionUser | null> {
   let token: string | null = null;
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith("Bearer ")) {

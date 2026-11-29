@@ -1,9 +1,12 @@
-import makeWASocket, {
+import * as BaileysNamespace from "@whiskeysockets/baileys";
+import {
   useMultiFileAuthState,
   DisconnectReason,
   Browsers,
+  fetchLatestWaWebVersion,
+  makeCacheableSignalKeyStore,
   type WASocket,
-  type ConnectionState
+  type ConnectionState,
 } from "@whiskeysockets/baileys";
 import pino from "pino";
 import QRCode from "qrcode";
@@ -11,6 +14,13 @@ import fs from "fs";
 import path from "path";
 import crypto from "crypto";
 import { getMySQLPool, isMySQLConfigured, toMySQLDateTime } from "./mysqlDb";
+
+const makeWASocket: typeof BaileysNamespace.default =
+  (BaileysNamespace as any).makeWASocket ||
+  (typeof (BaileysNamespace as any).default === "function"
+    ? (BaileysNamespace as any).default
+    : (BaileysNamespace as any).default?.makeWASocket ||
+      (BaileysNamespace as any).default?.default);
 
 export interface WhatsAppBotStatus {
   isConnected: boolean;
@@ -20,6 +30,85 @@ export interface WhatsAppBotStatus {
   userName: string | null;
   error: string | null;
   lastConnectedAt: string | null;
+}
+
+interface TenantBotState {
+  tenantId: string;
+  sessionDir: string;
+  sock: WASocket | null;
+  currentStatus: WhatsAppBotStatus;
+  isManualDisconnect: boolean;
+  reconnectTimer: NodeJS.Timeout | null;
+  connectingPromise: Promise<WhatsAppBotStatus> | null;
+  saveCloudTimer: NodeJS.Timeout | null;
+  pendingCredsSave: Promise<void>;
+  lastCloudRestoreAttempt: number;
+  recentSends: Map<string, number>;
+}
+
+const CLOUD_RESTORE_COOLDOWN_MS = 5 * 60 * 1000;
+const SESSIONS_ROOT_DIR = path.resolve(process.cwd(), "whatsapp_sessions");
+const tenantBots = new Map<string, TenantBotState>();
+
+let cachedWaVersion: { version: [number, number, number]; fetchedAt: number } | null = null;
+
+function createEmptyStatus(): WhatsAppBotStatus {
+  return {
+    isConnected: false,
+    isConnecting: false,
+    qrCodeDataUrl: null,
+    userPhone: null,
+    userName: null,
+    error: null,
+    lastConnectedAt: null,
+  };
+}
+
+export function normalizeTenantId(tenantId?: string | null): string {
+  const cleaned = String(tenantId || "")
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]/g, "")
+    .slice(0, 64);
+  return cleaned || "default";
+}
+
+function getBackupKey(tenantId: string): string {
+  return `whatsapp_bot_session_backup_${tenantId}`;
+}
+
+function getStatusKey(tenantId: string): string {
+  return `whatsapp_bot_status_${tenantId}`;
+}
+
+function getTenantSessionDir(tenantId: string): string {
+  const safeId = normalizeTenantId(tenantId);
+  const resolved = path.resolve(SESSIONS_ROOT_DIR, safeId);
+  if (!resolved.startsWith(SESSIONS_ROOT_DIR + path.sep)) {
+    throw new Error("Invalid WhatsApp session path");
+  }
+  return resolved;
+}
+
+function getTenantState(tenantId?: string | null): TenantBotState {
+  const safeId = normalizeTenantId(tenantId);
+  let state = tenantBots.get(safeId);
+  if (!state) {
+    state = {
+      tenantId: safeId,
+      sessionDir: getTenantSessionDir(safeId),
+      sock: null,
+      currentStatus: createEmptyStatus(),
+      isManualDisconnect: false,
+      reconnectTimer: null,
+      connectingPromise: null,
+      saveCloudTimer: null,
+      pendingCredsSave: Promise.resolve(),
+      lastCloudRestoreAttempt: 0,
+      recentSends: new Map<string, number>(),
+    };
+    tenantBots.set(safeId, state);
+  }
+  return state;
 }
 
 async function readSettingValue(key: string): Promise<any | null> {
@@ -41,14 +130,19 @@ async function readSettingValue(key: string): Promise<any | null> {
   return raw;
 }
 
-async function upsertSettingValue(key: string, value: unknown): Promise<void> {
+async function upsertSettingValue(
+  key: string,
+  value: unknown,
+  laundryId?: string | null
+): Promise<void> {
   if (!isMySQLConfigured()) return;
   const pool = getMySQLPool();
   const now = toMySQLDateTime(new Date().toISOString());
   const id = crypto.randomUUID();
+  const scopedLaundryId = laundryId && laundryId !== "default" ? laundryId : null;
   await pool.execute(
-    "INSERT INTO `settings` (`id`, `key`, `value`, `updated_at`) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), `updated_at` = VALUES(`updated_at`)",
-    [id, key, JSON.stringify(value), now]
+    "INSERT INTO `settings` (`id`, `key`, `value`, `laundry_id`, `updated_at`) VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), `laundry_id` = VALUES(`laundry_id`), `updated_at` = VALUES(`updated_at`)",
+    [id, key, JSON.stringify(value), scopedLaundryId, now]
   );
 }
 
@@ -59,141 +153,117 @@ async function deleteSettingsKeys(keys: string[]): Promise<void> {
   await pool.execute(`DELETE FROM \`settings\` WHERE \`key\` IN (${placeholders})`, keys);
 }
 
-let sock: WASocket | null = null;
-let currentStatus: WhatsAppBotStatus = {
-  isConnected: false,
-  isConnecting: false,
-  qrCodeDataUrl: null,
-  userPhone: null,
-  userName: null,
-  error: null,
-  lastConnectedAt: null,
-};
-
-let isManualDisconnect = false;
-let reconnectTimer: NodeJS.Timeout | null = null;
-let connectingPromise: Promise<WhatsAppBotStatus> | null = null;
-let saveCloudTimer: NodeJS.Timeout | null = null;
-
-const sessionDir = path.join(process.cwd(), "whatsapp_session");
-
-function ensureSessionDir() {
+function ensureSessionDir(sessionDir: string) {
   if (!fs.existsSync(sessionDir)) {
     fs.mkdirSync(sessionDir, { recursive: true });
   }
 }
 
-/**
- * Check if a REAL, authenticated session exists on local disk.
- * A session is only valid if creds.json exists AND registered is true or user jid is present.
- */
-export function hasExistingSession(): boolean {
+export function hasExistingSession(tenantId?: string | null): boolean {
   try {
-    if (!fs.existsSync(sessionDir)) return false;
-    const credsPath = path.join(sessionDir, "creds.json");
+    const state = getTenantState(tenantId);
+    if (!fs.existsSync(state.sessionDir)) return false;
+    const credsPath = path.join(state.sessionDir, "creds.json");
     if (!fs.existsSync(credsPath)) return false;
     const raw = fs.readFileSync(credsPath, "utf8");
     const parsed = JSON.parse(raw);
     return Boolean(parsed.registered === true || parsed.me?.id);
-  } catch (e) {
+  } catch {
     return false;
   }
 }
 
-/**
- * Clean temporary unauthenticated session files if not registered
- */
-function cleanUnauthenticatedSession() {
+function cleanUnauthenticatedSession(state: TenantBotState) {
   try {
-    if (fs.existsSync(sessionDir) && !hasExistingSession()) {
-      fs.rmSync(sessionDir, { recursive: true, force: true });
+    if (fs.existsSync(state.sessionDir) && !hasExistingSession(state.tenantId)) {
+      fs.rmSync(state.sessionDir, { recursive: true, force: true });
     }
   } catch (e) {
-    console.warn("[WhatsApp Bot] Could not clean unauthenticated session dir:", e);
+    console.warn(`[WhatsApp Bot][${state.tenantId}] Could not clean unauthenticated session dir:`, e);
   }
 }
 
-/**
- * Backup all WhatsApp session credentials from local disk to Supabase settings table
- * so that any device or newly created container automatically shares and restores the same session.
- */
-export async function saveSessionToCloud(): Promise<boolean> {
+export async function saveSessionToCloud(tenantId?: string | null): Promise<boolean> {
+  const state = getTenantState(tenantId);
   try {
-    if (!hasExistingSession()) {
+    if (!hasExistingSession(state.tenantId)) {
       return false;
     }
 
-    ensureSessionDir();
-    const fileNames = fs.readdirSync(sessionDir);
+    ensureSessionDir(state.sessionDir);
+    const fileNames = fs.readdirSync(state.sessionDir);
     if (!fileNames.includes("creds.json")) {
       return false;
     }
 
     const files: Record<string, string> = {};
     for (const f of fileNames) {
-      const fullPath = path.join(sessionDir, f);
+      const fullPath = path.join(state.sessionDir, f);
       try {
         const stat = fs.statSync(fullPath);
         if (stat.isFile()) {
           files[f] = fs.readFileSync(fullPath).toString("base64");
         }
       } catch (readErr) {
-        console.warn(`[WhatsApp Bot] Could not read session file ${f}:`, readErr);
+        console.warn(`[WhatsApp Bot][${state.tenantId}] Could not read session file ${f}:`, readErr);
       }
     }
 
-    if (!files["creds.json"]) {
+    if (!files["creds.json"] || !isMySQLConfigured()) {
       return false;
     }
 
-    if (!isMySQLConfigured()) {
-      return false;
-    }
+    await upsertSettingValue(
+      getBackupKey(state.tenantId),
+      {
+        files,
+        updatedAt: new Date().toISOString(),
+      },
+      state.tenantId
+    );
 
-    await upsertSettingValue("whatsapp_bot_session_backup", {
-      files,
-      updatedAt: new Date().toISOString(),
-    });
+    await upsertSettingValue(
+      getStatusKey(state.tenantId),
+      {
+        ...state.currentStatus,
+        isConnecting: false,
+        qrCodeDataUrl: null,
+        updatedAt: new Date().toISOString(),
+      },
+      state.tenantId
+    );
 
-    // Also persist connection metadata in MySQL
-    await upsertSettingValue("whatsapp_bot_status", {
-      ...currentStatus,
-      isConnecting: false,
-      qrCodeDataUrl: null,
-      updatedAt: new Date().toISOString(),
-    });
-
-    console.log(`[WhatsApp Bot] Session backed up to MySQL successfully (${Object.keys(files).length} files).`);
+    console.log(
+      `[WhatsApp Bot][${state.tenantId}] Session backed up to MySQL (${Object.keys(files).length} files).`
+    );
     return true;
   } catch (err: any) {
-    console.error("[WhatsApp Bot] saveSessionToCloud error:", err);
+    console.error(`[WhatsApp Bot][${state.tenantId}] saveSessionToCloud error:`, err);
     return false;
   }
 }
 
-let lastCloudRestoreAttempt = 0;
-const CLOUD_RESTORE_COOLDOWN_MS = 5 * 60 * 1000;
-
-function debouncedSaveSessionToCloud() {
-  if (saveCloudTimer) clearTimeout(saveCloudTimer);
-  saveCloudTimer = setTimeout(() => {
-    saveSessionToCloud().catch((e) => console.error("[WhatsApp Bot] MySQL save failed:", e));
+function debouncedSaveSessionToCloud(state: TenantBotState) {
+  if (state.saveCloudTimer) clearTimeout(state.saveCloudTimer);
+  state.saveCloudTimer = setTimeout(() => {
+    saveSessionToCloud(state.tenantId).catch((e) =>
+      console.error(`[WhatsApp Bot][${state.tenantId}] MySQL save failed:`, e)
+    );
   }, 60000);
 }
 
-/**
- * Restore WhatsApp session credentials from MySQL backup to local disk.
- */
-export async function restoreSessionFromCloud(): Promise<boolean> {
+export async function restoreSessionFromCloud(tenantId?: string | null): Promise<boolean> {
+  const state = getTenantState(tenantId);
   if (!isMySQLConfigured()) return false;
+
   const now = Date.now();
-  if (now - lastCloudRestoreAttempt < CLOUD_RESTORE_COOLDOWN_MS) {
+  if (now - state.lastCloudRestoreAttempt < CLOUD_RESTORE_COOLDOWN_MS) {
     return false;
   }
-  lastCloudRestoreAttempt = now;
+  state.lastCloudRestoreAttempt = now;
 
   try {
-    const backupVal = await readSettingValue("whatsapp_bot_session_backup");
+    const backupVal = await readSettingValue(getBackupKey(state.tenantId));
     if (!backupVal || !backupVal.files) {
       return false;
     }
@@ -203,20 +273,19 @@ export async function restoreSessionFromCloud(): Promise<boolean> {
       return false;
     }
 
-    // Validate that creds in backup are registered
     try {
       const decoded = Buffer.from(files["creds.json"], "base64").toString("utf8");
       const parsed = JSON.parse(decoded);
       if (!parsed.registered && !parsed.me?.id) {
-        console.log("[WhatsApp Bot] MySQL backup has unauthenticated credentials, skipping.");
+        console.log(`[WhatsApp Bot][${state.tenantId}] MySQL backup has unauthenticated credentials, skipping.`);
         return false;
       }
-    } catch (e) {
+    } catch {
       return false;
     }
 
-    ensureSessionDir();
-    const resolvedBase = path.resolve(sessionDir);
+    ensureSessionDir(state.sessionDir);
+    const resolvedBase = path.resolve(state.sessionDir);
     let writtenCount = 0;
     for (const [fName, b64] of Object.entries(files)) {
       if (typeof b64 === "string") {
@@ -229,130 +298,183 @@ export async function restoreSessionFromCloud(): Promise<boolean> {
       }
     }
 
-    // If status backup exists, hydrate basic phone info
     try {
-      const val = await readSettingValue("whatsapp_bot_status");
+      const val = await readSettingValue(getStatusKey(state.tenantId));
       if (val) {
-        if (val.userPhone) currentStatus.userPhone = val.userPhone;
-        if (val.userName) currentStatus.userName = val.userName;
-        if (val.lastConnectedAt) currentStatus.lastConnectedAt = val.lastConnectedAt;
+        if (val.userPhone) state.currentStatus.userPhone = val.userPhone;
+        if (val.userName) state.currentStatus.userName = val.userName;
+        if (val.lastConnectedAt) state.currentStatus.lastConnectedAt = val.lastConnectedAt;
       }
-    } catch (sErr) {}
+    } catch {}
 
-    console.log(`[WhatsApp Bot] Restored session from MySQL backup (${writtenCount} files).`);
+    console.log(
+      `[WhatsApp Bot][${state.tenantId}] Restored session from MySQL backup (${writtenCount} files).`
+    );
     return true;
   } catch (err) {
-    console.error("[WhatsApp Bot] restoreSessionFromCloud error:", err);
+    console.error(`[WhatsApp Bot][${state.tenantId}] restoreSessionFromCloud error:`, err);
     return false;
   }
 }
 
-function formatToJid(phone: string): string {
-  let digits = phone.replace(/\D/g, "");
-  if (digits.startsWith("00966")) {
+function normalizeDigits(phone: string): string {
+  return String(phone || "")
+    .replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)))
+    .replace(/[۰-۹]/g, (d) => String("۰۱۲۳۴۵۶۷۸۹".indexOf(d)))
+    .replace(/\D/g, "");
+}
+
+function getConnectedCountryCode(state: TenantBotState): string | null {
+  const userDigits = normalizeDigits(state.currentStatus.userPhone || "");
+  if (!userDigits) return null;
+  for (const cc of ["966", "971", "974", "973", "968", "965", "212", "213", "216", "20", "1"]) {
+    if (userDigits.startsWith(cc)) return cc;
+  }
+  return null;
+}
+
+function formatToJid(phone: string, state: TenantBotState): string {
+  let digits = normalizeDigits(phone);
+  if (digits.startsWith("00")) {
     digits = digits.slice(2);
-  } else if (digits.startsWith("05")) {
+  } else if (digits.startsWith("05") && digits.length === 10) {
     digits = "966" + digits.slice(1);
   } else if (digits.length === 9 && digits.startsWith("5")) {
     digits = "966" + digits;
+  } else if ((digits.startsWith("06") || digits.startsWith("07")) && digits.length === 10) {
+    digits = "212" + digits.slice(1);
+  } else if (digits.length === 9 && (digits.startsWith("6") || digits.startsWith("7"))) {
+    digits = "212" + digits;
+  } else if (digits.startsWith("0")) {
+    const cc = getConnectedCountryCode(state);
+    digits = (cc || "") + digits.replace(/^0+/, "");
   }
   digits = digits.replace(/^0+/, "");
   return `${digits}@s.whatsapp.net`;
 }
 
-export function getWhatsAppStatus(): WhatsAppBotStatus {
-  if (!currentStatus.isConnected && !currentStatus.isConnecting && !sock) {
-    if (hasExistingSession()) {
-      // Auto-reconnect in background if a registered local session is present
-      connectWhatsAppBot().catch(() => {});
+export function getWhatsAppStatus(tenantId?: string | null): WhatsAppBotStatus {
+  const state = getTenantState(tenantId);
+  if (!state.currentStatus.isConnected && !state.currentStatus.isConnecting && !state.sock) {
+    if (hasExistingSession(state.tenantId)) {
+      connectWhatsAppBot(state.tenantId).catch(() => {});
       return {
-        ...currentStatus,
+        ...state.currentStatus,
         isConnecting: true,
       };
     }
   }
-  return { ...currentStatus };
+  return { ...state.currentStatus };
 }
 
-export async function connectWhatsAppBot(forceRefresh = false): Promise<WhatsAppBotStatus> {
-  // If already connected, return status
-  if (sock && currentStatus.isConnected) {
-    return getWhatsAppStatus();
+export async function connectWhatsAppBot(
+  tenantId?: string | null,
+  forceRefresh = false
+): Promise<WhatsAppBotStatus> {
+  const botState = getTenantState(tenantId);
+
+  if (botState.sock && botState.currentStatus.isConnected) {
+    return getWhatsAppStatus(botState.tenantId);
   }
 
-  // If we already have a QR ready and no force refresh requested, return it immediately!
-  if (!forceRefresh && currentStatus.qrCodeDataUrl && !currentStatus.isConnected) {
-    return getWhatsAppStatus();
+  if (!forceRefresh && botState.currentStatus.qrCodeDataUrl && !botState.currentStatus.isConnected) {
+    return getWhatsAppStatus(botState.tenantId);
   }
 
-  // If a connection attempt is already in progress and no forced refresh requested, wait for it
-  if (!forceRefresh && connectingPromise && currentStatus.isConnecting) {
-    return connectingPromise;
+  if (!forceRefresh && botState.connectingPromise && botState.currentStatus.isConnecting) {
+    return botState.connectingPromise;
   }
 
-  if (forceRefresh) {
-    cleanUnauthenticatedSession();
-    currentStatus.qrCodeDataUrl = null;
-  }
-
-  // Before connecting, check if cloud backup exists and restore if needed
-  if (!hasExistingSession()) {
+  if (forceRefresh && !botState.currentStatus.isConnected) {
     try {
-      await restoreSessionFromCloud();
-    } catch (e) {}
+      if (fs.existsSync(botState.sessionDir)) {
+        fs.rmSync(botState.sessionDir, { recursive: true, force: true });
+      }
+    } catch {
+      cleanUnauthenticatedSession(botState);
+    }
+    botState.currentStatus.qrCodeDataUrl = null;
   }
 
-  // Clean up any existing socket before creating a new one
-  if (sock) {
+  if (!forceRefresh && !hasExistingSession(botState.tenantId)) {
     try {
-      sock.ev.removeAllListeners("connection.update");
-      sock.ev.removeAllListeners("creds.update");
-      sock.end(undefined);
-    } catch (e) {}
-    sock = null;
+      await restoreSessionFromCloud(botState.tenantId);
+    } catch {}
   }
 
-  isManualDisconnect = false;
-  currentStatus.isConnecting = true;
-  currentStatus.error = null;
+  if (botState.sock) {
+    try {
+      botState.sock.ev.removeAllListeners("connection.update");
+      botState.sock.ev.removeAllListeners("creds.update");
+      botState.sock.end(undefined);
+    } catch {}
+    botState.sock = null;
+  }
 
-  connectingPromise = new Promise(async (resolve) => {
+  botState.isManualDisconnect = false;
+  botState.currentStatus.isConnecting = true;
+  botState.currentStatus.error = null;
+
+  botState.connectingPromise = new Promise(async (resolve) => {
     let resolved = false;
     const safeResolve = (statusVal: WhatsAppBotStatus) => {
       if (!resolved) {
         resolved = true;
-        connectingPromise = null;
+        botState.connectingPromise = null;
         resolve(statusVal);
       }
     };
 
     try {
-      ensureSessionDir();
-      const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
+      await botState.pendingCredsSave.catch(() => {});
+      ensureSessionDir(botState.sessionDir);
+      const { state, saveCreds } = await useMultiFileAuthState(botState.sessionDir);
 
       const logger = pino({ level: "silent" });
+      let waVersion: [number, number, number] | undefined =
+        cachedWaVersion && Date.now() - cachedWaVersion.fetchedAt < 3600_000
+          ? cachedWaVersion.version
+          : undefined;
+      if (!waVersion) {
+        try {
+          const verInfo = await fetchLatestWaWebVersion({});
+          if (verInfo?.version && Array.isArray(verInfo.version)) {
+            waVersion = verInfo.version as [number, number, number];
+            cachedWaVersion = { version: waVersion, fetchedAt: Date.now() };
+          }
+        } catch {
+          console.warn("[WhatsApp Bot] Could not fetch latest WA Web version, using default.");
+        }
+      }
 
-      sock = makeWASocket({
-        auth: state,
+      const newSock = makeWASocket({
+        ...(waVersion ? { version: waVersion } : {}),
+        auth: {
+          creds: state.creds,
+          keys: makeCacheableSignalKeyStore(state.keys, logger),
+        },
         logger,
         printQRInTerminal: false,
-        browser: Browsers.macOS("Desktop"),
+        browser: Browsers.ubuntu("Chrome"),
         connectTimeoutMs: 60000,
         defaultQueryTimeoutMs: 60000,
         keepAliveIntervalMs: 30000,
         syncFullHistory: false,
       });
+      botState.sock = newSock;
 
-      sock.ev.on("creds.update", async () => {
-        try {
-          await saveCreds();
-          debouncedSaveSessionToCloud();
-        } catch (e) {
-          console.error("[WhatsApp Bot] creds save error:", e);
-        }
+      newSock.ev.on("creds.update", () => {
+        botState.pendingCredsSave = botState.pendingCredsSave
+          .then(() => saveCreds())
+          .then(() => {
+            debouncedSaveSessionToCloud(botState);
+          })
+          .catch((e) => {
+            console.error(`[WhatsApp Bot][${botState.tenantId}] creds save error:`, e);
+          });
       });
 
-      sock.ev.on("connection.update", async (update: Partial<ConnectionState>) => {
+      newSock.ev.on("connection.update", async (update: Partial<ConnectionState>) => {
         const { connection, lastDisconnect, qr } = update;
 
         if (qr) {
@@ -365,238 +487,269 @@ export async function connectWhatsAppBot(forceRefresh = false): Promise<WhatsApp
                 light: "#ffffff",
               },
             });
-            currentStatus.qrCodeDataUrl = dataUrl;
-            currentStatus.isConnecting = false;
-            currentStatus.isConnected = false;
-            currentStatus.error = null;
-            // IMMEDIATELY resolve with QR code so the UI renders it without waiting!
-            safeResolve(getWhatsAppStatus());
+            botState.currentStatus.qrCodeDataUrl = dataUrl;
+            botState.currentStatus.isConnecting = false;
+            botState.currentStatus.isConnected = false;
+            botState.currentStatus.error = null;
+            safeResolve(getWhatsAppStatus(botState.tenantId));
           } catch (qrErr: any) {
-            console.error("Failed to render QR Code DataURL:", qrErr);
+            console.error(`[WhatsApp Bot][${botState.tenantId}] Failed to render QR Code:`, qrErr);
           }
         }
 
         if (connection === "open") {
-          currentStatus.isConnected = true;
-          currentStatus.isConnecting = false;
-          currentStatus.qrCodeDataUrl = null;
-          currentStatus.error = null;
-          currentStatus.lastConnectedAt = new Date().toISOString();
+          botState.currentStatus.isConnected = true;
+          botState.currentStatus.isConnecting = false;
+          botState.currentStatus.qrCodeDataUrl = null;
+          botState.currentStatus.error = null;
+          botState.currentStatus.lastConnectedAt = new Date().toISOString();
 
-          const rawId = sock?.user?.id || "";
+          const rawId = newSock?.user?.id || "";
           const phoneOnly = rawId.split(":")[0]?.split("@")[0] || "";
-          currentStatus.userPhone = phoneOnly ? `+${phoneOnly}` : "متصل";
-          currentStatus.userName = sock?.user?.name || "جوال المغسلة";
+          botState.currentStatus.userPhone = phoneOnly ? `+${phoneOnly}` : "متصل";
+          botState.currentStatus.userName = newSock?.user?.name || "جوال المغسلة";
 
-          console.log(`[WhatsApp Bot] Connected successfully as ${currentStatus.userPhone}`);
-          
-          // Immediate cloud persistence upon opening connection
-          saveSessionToCloud().catch(err => {
-            console.error("[WhatsApp Bot] Failed initial cloud session save:", err);
+          console.log(
+            `[WhatsApp Bot][${botState.tenantId}] Connected successfully as ${botState.currentStatus.userPhone}`
+          );
+
+          saveSessionToCloud(botState.tenantId).catch((err) => {
+            console.error(`[WhatsApp Bot][${botState.tenantId}] Initial MySQL session save failed:`, err);
           });
 
-          safeResolve(getWhatsAppStatus());
+          safeResolve(getWhatsAppStatus(botState.tenantId));
         }
 
         if (connection === "close") {
-          currentStatus.isConnected = false;
+          botState.currentStatus.isConnected = false;
           const statusCode = (lastDisconnect?.error as any)?.output?.statusCode;
           const isLoggedOut = statusCode === DisconnectReason.loggedOut;
 
-          console.log(`[WhatsApp Bot] Connection closed. Status: ${statusCode}, isLoggedOut: ${isLoggedOut}`);
+          console.log(
+            `[WhatsApp Bot][${botState.tenantId}] Connection closed. Status: ${statusCode}, isLoggedOut: ${isLoggedOut}`
+          );
 
-          if (isLoggedOut || isManualDisconnect) {
-            currentStatus.isConnecting = false;
-            currentStatus.qrCodeDataUrl = null;
-            currentStatus.userPhone = null;
-            currentStatus.userName = null;
+          if (isLoggedOut || botState.isManualDisconnect) {
+            botState.currentStatus.isConnecting = false;
+            botState.currentStatus.qrCodeDataUrl = null;
+            botState.currentStatus.userPhone = null;
+            botState.currentStatus.userName = null;
             try {
-              if (fs.existsSync(sessionDir)) {
-                fs.rmSync(sessionDir, { recursive: true, force: true });
+              if (fs.existsSync(botState.sessionDir)) {
+                fs.rmSync(botState.sessionDir, { recursive: true, force: true });
               }
             } catch (e) {
-              console.error("Failed to remove session dir:", e);
+              console.error(`[WhatsApp Bot][${botState.tenantId}] Failed to remove session dir:`, e);
             }
 
-            // Remove MySQL backup if explicitly logged out or disconnected
             try {
-              await deleteSettingsKeys(["whatsapp_bot_session_backup", "whatsapp_bot_status"]);
-              console.log("[WhatsApp Bot] Removed session backup from MySQL on logout.");
+              await deleteSettingsKeys([
+                getBackupKey(botState.tenantId),
+                getStatusKey(botState.tenantId),
+              ]);
+              console.log(`[WhatsApp Bot][${botState.tenantId}] Removed MySQL backup on logout.`);
             } catch (delErr) {
-              console.error("[WhatsApp Bot] Error deleting MySQL session backup:", delErr);
+              console.error(`[WhatsApp Bot][${botState.tenantId}] Error deleting MySQL backup:`, delErr);
             }
 
-            sock = null;
-            safeResolve(getWhatsAppStatus());
+            botState.sock = null;
+            safeResolve(getWhatsAppStatus(botState.tenantId));
           } else {
-            // Unexpected close: only auto-reconnect if we have a real registered session
-            if (hasExistingSession()) {
-              currentStatus.isConnecting = true;
-              if (reconnectTimer) clearTimeout(reconnectTimer);
-              reconnectTimer = setTimeout(() => {
-                if (!isManualDisconnect) {
-                  console.log("[WhatsApp Bot] Attempting auto-reconnect...");
-                  connectWhatsAppBot();
+            const isRestartRequired = statusCode === DisconnectReason.restartRequired;
+            if (isRestartRequired || hasExistingSession(botState.tenantId)) {
+              botState.currentStatus.isConnecting = true;
+              if (isRestartRequired) {
+                botState.currentStatus.qrCodeDataUrl = null;
+                botState.sock = null;
+              }
+              if (botState.reconnectTimer) clearTimeout(botState.reconnectTimer);
+              botState.reconnectTimer = setTimeout(() => {
+                if (!botState.isManualDisconnect) {
+                  console.log(
+                    `[WhatsApp Bot][${botState.tenantId}] Reconnecting (statusCode=${statusCode})...`
+                  );
+                  connectWhatsAppBot(botState.tenantId);
                 }
-              }, 4000);
+              }, isRestartRequired ? 250 : 4000);
             } else {
-              currentStatus.isConnecting = false;
+              botState.currentStatus.isConnecting = false;
+              if (statusCode && statusCode !== 408) {
+                botState.currentStatus.error = `تعذر ربط الجهاز (رمز ${statusCode})، اضغط تحديث الرمز للمحاولة مرة أخرى.`;
+              }
             }
-            safeResolve(getWhatsAppStatus());
+            safeResolve(getWhatsAppStatus(botState.tenantId));
           }
         }
       });
 
-      // Fallback timer: if after 7 seconds nothing arrived, return current status
       setTimeout(() => {
-        safeResolve(getWhatsAppStatus());
+        safeResolve(getWhatsAppStatus(botState.tenantId));
       }, 7000);
-
     } catch (err: any) {
-      console.error("[WhatsApp Bot] Connection initialization error:", err);
-      currentStatus.isConnecting = false;
-      currentStatus.error = err?.message || "فشل بدء جلسة الواتساب";
-      safeResolve(getWhatsAppStatus());
+      console.error(`[WhatsApp Bot][${botState.tenantId}] Connection initialization error:`, err);
+      botState.currentStatus.isConnecting = false;
+      botState.currentStatus.error = err?.message || "فشل بدء جلسة الواتساب";
+      safeResolve(getWhatsAppStatus(botState.tenantId));
     }
   });
 
-  return connectingPromise;
+  return botState.connectingPromise;
 }
 
-export async function disconnectWhatsAppBot(): Promise<WhatsAppBotStatus> {
-  isManualDisconnect = true;
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
+export async function disconnectWhatsAppBot(tenantId?: string | null): Promise<WhatsAppBotStatus> {
+  const botState = getTenantState(tenantId);
+  botState.isManualDisconnect = true;
+  if (botState.reconnectTimer) {
+    clearTimeout(botState.reconnectTimer);
+    botState.reconnectTimer = null;
   }
 
-  if (sock) {
+  if (botState.sock) {
     try {
-      await sock.logout();
-    } catch (e) {}
+      await botState.sock.logout();
+    } catch {}
     try {
-      sock.end(undefined);
-    } catch (e) {}
-    sock = null;
+      botState.sock.end(undefined);
+    } catch {}
+    botState.sock = null;
   }
 
   try {
-    if (fs.existsSync(sessionDir)) {
-      fs.rmSync(sessionDir, { recursive: true, force: true });
+    if (fs.existsSync(botState.sessionDir)) {
+      fs.rmSync(botState.sessionDir, { recursive: true, force: true });
     }
   } catch (e) {
-    console.error("Failed to clean session folder:", e);
+    console.error(`[WhatsApp Bot][${botState.tenantId}] Failed to clean session folder:`, e);
   }
 
   try {
-    await deleteSettingsKeys(["whatsapp_bot_session_backup", "whatsapp_bot_status"]);
-    console.log("[WhatsApp Bot] Cleared MySQL session backup on disconnect.");
+    await deleteSettingsKeys([
+      getBackupKey(botState.tenantId),
+      getStatusKey(botState.tenantId),
+    ]);
+    console.log(`[WhatsApp Bot][${botState.tenantId}] Cleared MySQL session backup on disconnect.`);
   } catch (e) {
-    console.error("Failed to clear MySQL session backup:", e);
+    console.error(`[WhatsApp Bot][${botState.tenantId}] Failed to clear MySQL backup:`, e);
   }
 
-  currentStatus = {
-    isConnected: false,
-    isConnecting: false,
-    qrCodeDataUrl: null,
-    userPhone: null,
-    userName: null,
-    error: null,
-    lastConnectedAt: null,
-  };
-
-  return getWhatsAppStatus();
+  botState.currentStatus = createEmptyStatus();
+  return getWhatsAppStatus(botState.tenantId);
 }
 
-// Deduplication cache to prevent identical back-to-back WhatsApp messages within short timeframes
-const recentSends = new Map<string, number>();
-
-// Clean up stale cache entries periodically
 setInterval(() => {
   const now = Date.now();
-  for (const [key, timestamp] of recentSends.entries()) {
-    if (now - timestamp > 60000) {
-      recentSends.delete(key);
+  for (const botState of tenantBots.values()) {
+    for (const [key, timestamp] of botState.recentSends.entries()) {
+      if (now - timestamp > 60000) {
+        botState.recentSends.delete(key);
+      }
     }
   }
 }, 30000);
 
 export async function sendWhatsAppMessageAndPdf(params: {
+  tenantId?: string | null;
   toPhone: string;
   message: string;
   pdfBase64?: string;
   pdfFileName?: string;
 }): Promise<{ success: boolean; messageId?: string; error?: string }> {
-  const { toPhone, message, pdfBase64, pdfFileName } = params;
+  const { tenantId, toPhone, message, pdfBase64, pdfFileName } = params;
+  const botState = getTenantState(tenantId);
 
   if (!toPhone) {
     return { success: false, error: "رقم هاتف العميل مطلوب" };
   }
 
-  // If not connected yet, try auto-connecting from cloud session before failing
-  if (!sock || !currentStatus.isConnected) {
-    if (hasExistingSession()) {
+  if (!botState.sock || !botState.currentStatus.isConnected) {
+    if (hasExistingSession(botState.tenantId)) {
       try {
-        await connectWhatsAppBot();
-      } catch (e) {}
+        await connectWhatsAppBot(botState.tenantId);
+      } catch {}
     } else {
-      const restored = await restoreSessionFromCloud();
+      const restored = await restoreSessionFromCloud(botState.tenantId);
       if (restored) {
         try {
-          await connectWhatsAppBot();
-        } catch (e) {}
+          await connectWhatsAppBot(botState.tenantId);
+        } catch {}
       }
     }
   }
 
-  if (!sock || !currentStatus.isConnected) {
+  if (!botState.sock || !botState.currentStatus.isConnected) {
     return {
       success: false,
-      error: "بوت الواتساب في الخلفية غير متصل حالياً. يرجى مسح رمز QR لربط جوال المغسلة من الإعدادات.",
+      error: "بوت الواتساب لهذا الحساب غير متصل حالياً. يرجى مسح رمز QR لربط جوال المغسلة من الإعدادات.",
     };
   }
 
   try {
-    const cleanPhone = toPhone.replace(/\D/g, "");
-    // Extract invoice/order identifier if present, or first part of message
+    const cleanPhone = normalizeDigits(toPhone);
     const orderMatch = message.match(/(?:ORD-|\b#)(\w+)/i);
     const dedupKey = `${cleanPhone}_${orderMatch ? orderMatch[1] : message.slice(0, 35)}`;
     const now = Date.now();
-    const lastSendTime = recentSends.get(dedupKey);
+    const lastSendTime = botState.recentSends.get(dedupKey);
 
-    if (lastSendTime && (now - lastSendTime < 15000)) {
-      console.log(`[WhatsApp Bot] Prevented duplicate send to ${cleanPhone} (${dedupKey}) within 15s window.`);
+    if (lastSendTime && now - lastSendTime < 15000) {
+      console.log(
+        `[WhatsApp Bot][${botState.tenantId}] Prevented duplicate send to ${cleanPhone} (${dedupKey}).`
+      );
       return { success: true, messageId: "dedup-cached" };
     }
-    recentSends.set(dedupKey, now);
 
-    const jid = formatToJid(toPhone);
+    let jid = formatToJid(toPhone, botState);
+    const digitsForCheck = jid.split("@")[0];
+    try {
+      const checkRes = await botState.sock.onWhatsApp(digitsForCheck);
+      if (Array.isArray(checkRes) && checkRes.length > 0) {
+        if (!checkRes[0].exists) {
+          console.warn(
+            `[WhatsApp Bot][${botState.tenantId}] Phone number ${digitsForCheck} is not registered on WhatsApp.`
+          );
+          return {
+            success: false,
+            error: `الرقم (${digitsForCheck}) غير مسجل في واتساب. تأكد من إدخال الرقم مع رمز الدولة.`,
+          };
+        }
+        if (checkRes[0].jid) {
+          jid = checkRes[0].jid;
+        }
+      }
+    } catch (checkErr) {
+      console.warn(`[WhatsApp Bot][${botState.tenantId}] onWhatsApp check skipped for ${jid}:`, checkErr);
+    }
 
-    // 1. Send the primary text message
-    const sentMsg = await sock.sendMessage(jid, { text: message });
+    console.log(
+      `[WhatsApp Bot][${botState.tenantId}] (${botState.currentStatus.userPhone || "?"}) Sending to ${jid}...`
+    );
 
-    // 2. If PDF invoice is provided, send the document directly
+    const sentMsg = await botState.sock.sendMessage(jid, { text: message });
+    botState.recentSends.set(dedupKey, now);
+    console.log(
+      `[WhatsApp Bot][${botState.tenantId}] Text message sent to ${jid} (id=${sentMsg?.key?.id || "ok"}).`
+    );
+
     if (pdfBase64) {
       try {
         const cleanBase64 = pdfBase64.replace(/^data:[^;]+;base64,/, "");
         const pdfBuffer = Buffer.from(cleanBase64, "base64");
 
         const fileName = pdfFileName || "فاتورة_الطلب.pdf";
-        await sock.sendMessage(jid, {
+        await botState.sock.sendMessage(jid, {
           document: pdfBuffer,
           mimetype: "application/pdf",
           fileName: fileName,
           caption: "📄 نسخة الفاتورة الرسمية بصيغة PDF",
         });
+        console.log(`[WhatsApp Bot][${botState.tenantId}] PDF invoice sent to ${jid} (${fileName}).`);
       } catch (pdfSendErr: any) {
-        console.error("[WhatsApp Bot] Error sending PDF attachment:", pdfSendErr);
-        // We still succeeded in sending the text message!
+        console.error(`[WhatsApp Bot][${botState.tenantId}] Error sending PDF attachment:`, pdfSendErr);
       }
     }
 
     return { success: true, messageId: sentMsg?.key?.id || undefined };
   } catch (err: any) {
-    console.error("[WhatsApp Bot] Send message error:", err);
+    console.error(`[WhatsApp Bot][${botState.tenantId}] Send message error:`, err);
     return {
       success: false,
       error: err?.message || "حدث خطأ أثناء إرسال رسالة الواتساب للعميل.",
@@ -606,24 +759,62 @@ export async function sendWhatsAppMessageAndPdf(params: {
 
 export async function initWhatsAppBot() {
   try {
-    let hasLocal = hasExistingSession();
-    if (!hasLocal) {
-      console.log("[WhatsApp Bot] Checking Supabase cloud backup for existing session...");
-      const restored = await restoreSessionFromCloud();
-      if (restored) {
-        hasLocal = true;
-        console.log("[WhatsApp Bot] Restored session from Supabase cloud backup successfully!");
+    const discoveredTenants = new Set<string>();
+
+    if (fs.existsSync(SESSIONS_ROOT_DIR)) {
+      for (const entry of fs.readdirSync(SESSIONS_ROOT_DIR, { withFileTypes: true })) {
+        if (entry.isDirectory()) {
+          const safeId = normalizeTenantId(entry.name);
+          if (hasExistingSession(safeId)) {
+            discoveredTenants.add(safeId);
+          }
+        }
       }
     }
 
-    if (hasLocal) {
-      console.log("[WhatsApp Bot] Found existing session, auto-connecting in background...");
-      connectWhatsAppBot().catch(err => console.error("[WhatsApp Bot] Auto-connect failed:", err));
-    } else {
-      console.log("[WhatsApp Bot] Ready for pairing. Waiting for user QR scan request.");
+    if (isMySQLConfigured()) {
+      try {
+        const pool = getMySQLPool();
+        const [rows] = await pool.execute<any[]>(
+          "SELECT `key` FROM `settings` WHERE `key` LIKE 'whatsapp_bot_session_backup_%'"
+        );
+        for (const r of rows || []) {
+          const key = String(r.key || "");
+          const suffix = key.slice("whatsapp_bot_session_backup_".length);
+          if (suffix) {
+            discoveredTenants.add(normalizeTenantId(suffix));
+          }
+        }
+      } catch (dbErr) {
+        console.warn("[WhatsApp Bot] Could not scan MySQL tenant backups on startup:", dbErr);
+      }
+    }
+
+    if (discoveredTenants.size === 0) {
+      console.log("[WhatsApp Bot] Multi-tenant bot ready. Waiting for account QR scan.");
+      return;
+    }
+
+    console.log(
+      `[WhatsApp Bot] Initializing ${discoveredTenants.size} tenant session(s): ${Array.from(discoveredTenants).join(", ")}`
+    );
+
+    for (const tenantId of discoveredTenants) {
+      try {
+        let hasLocal = hasExistingSession(tenantId);
+        if (!hasLocal) {
+          hasLocal = await restoreSessionFromCloud(tenantId);
+        }
+        if (hasLocal) {
+          connectWhatsAppBot(tenantId).catch((err) =>
+            console.error(`[WhatsApp Bot][${tenantId}] Auto-connect failed:`, err)
+          );
+        }
+      } catch (err) {
+        console.error(`[WhatsApp Bot][${tenantId}] Startup restore failed:`, err);
+      }
     }
   } catch (e) {
     console.error("[WhatsApp Bot] Initialization error:", e);
   }
 }
-

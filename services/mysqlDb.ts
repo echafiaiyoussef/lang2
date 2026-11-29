@@ -154,6 +154,9 @@ export async function ensureMySQLSchema(): Promise<void> {
     "ALTER TABLE `profiles` ADD COLUMN `saas_billing_cycle` VARCHAR(32) NULL",
     "ALTER TABLE `profiles` ADD COLUMN `status` VARCHAR(32) DEFAULT 'active'",
     "ALTER TABLE `profiles` ADD COLUMN `last_login_at` DATETIME(3) NULL",
+    "ALTER TABLE `orders` ADD INDEX `idx_orders_laundry_created` (`laundry_id`, `created_at`)",
+    "ALTER TABLE `subscriptions` ADD INDEX `idx_subs_laundry_created` (`laundry_id`, `created_at`)",
+    "ALTER TABLE `categories` ADD INDEX `idx_categories_laundry_created` (`laundry_id`, `created_at`)",
     `CREATE TABLE IF NOT EXISTS \`laundries\` (
       \`id\` VARCHAR(64) NOT NULL PRIMARY KEY,
       \`name\` VARCHAR(255) NOT NULL,
@@ -168,8 +171,8 @@ export async function ensureMySQLSchema(): Promise<void> {
     try {
       await p.query(sql);
     } catch (err: any) {
-      // Ignore duplicate column (1060)
-      if (err?.errno !== 1060) {
+      // Ignore duplicate column (1060) and duplicate index (1061)
+      if (err?.errno !== 1060 && err?.errno !== 1061) {
         console.warn("[MySQL] Schema check note:", err?.message);
       }
     }

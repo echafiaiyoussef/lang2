@@ -30,6 +30,10 @@ function buildHeaders(extra?: Record<string, string>): Record<string, string> {
   return headers;
 }
 
+export function getAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+  return buildHeaders(extra);
+}
+
 class MySQLQueryBuilder implements PromiseLike<DbResponse> {
   private table: string;
   private action: QueryAction = "select";

@@ -11,7 +11,7 @@ import {
   sendWhatsAppMessageAndPdf,
   hasExistingSession,
 } from "./services/whatsappBotServer";
-import { createMySQLApiRouter } from "./services/mysqlApiRouter";
+import { createMySQLApiRouter, resolveSessionUser } from "./services/mysqlApiRouter";
 
 function loadLocalEnv() {
   try {
@@ -42,6 +42,18 @@ function loadLocalEnv() {
 
 loadLocalEnv();
 
+async function resolveWhatsAppTenantId(req: express.Request): Promise<string | null> {
+  const user = await resolveSessionUser(req);
+  if (!user) return null;
+  if (user.role === "super_admin") {
+    const requested =
+      (typeof req.body?.laundryId === "string" && req.body.laundryId.trim()) ||
+      (typeof req.query?.laundryId === "string" && req.query.laundryId.trim());
+    if (requested) return requested;
+  }
+  return user.laundry_id || user.id;
+}
+
 async function startServer() {
   const app = express();
   const PORT = 3000;
@@ -58,27 +70,51 @@ async function startServer() {
     res.json({ status: "ok" });
   });
 
-  // API Route - WhatsApp Bot Status
+  // API Route - WhatsApp Bot Status (isolated per tenant)
   app.get("/api/whatsapp/status", async (req, res) => {
     try {
-      let status = getWhatsAppStatus();
+      const tenantId = await resolveWhatsAppTenantId(req);
+      if (!tenantId) {
+        return res.json({
+          isConnected: false,
+          isConnecting: false,
+          qrCodeDataUrl: null,
+          userPhone: null,
+          userName: null,
+          error: null,
+          lastConnectedAt: null,
+        });
+      }
+      let status = getWhatsAppStatus(tenantId);
       if (!status.isConnected && !status.isConnecting && !status.qrCodeDataUrl) {
-        if (hasExistingSession()) {
-          connectWhatsAppBot().catch(() => {});
-          status = { ...getWhatsAppStatus(), isConnecting: true };
+        if (hasExistingSession(tenantId)) {
+          connectWhatsAppBot(tenantId).catch(() => {});
+          status = { ...getWhatsAppStatus(tenantId), isConnecting: true };
         }
       }
       res.json(status);
-    } catch (error: any) {
-      res.json(getWhatsAppStatus());
+    } catch {
+      res.json({
+        isConnected: false,
+        isConnecting: false,
+        qrCodeDataUrl: null,
+        userPhone: null,
+        userName: null,
+        error: null,
+        lastConnectedAt: null,
+      });
     }
   });
 
-  // API Route - Connect WhatsApp Bot (get QR or existing connection)
+  // API Route - Connect WhatsApp Bot (get QR or existing connection for tenant)
   app.post("/api/whatsapp/connect", async (req, res) => {
     try {
+      const tenantId = await resolveWhatsAppTenantId(req);
+      if (!tenantId) {
+        return res.status(401).json({ error: "يجب تسجيل الدخول أولاً لربط الواتساب" });
+      }
       const forceRefresh = Boolean(req.body?.forceRefresh);
-      const status = await connectWhatsAppBot(forceRefresh);
+      const status = await connectWhatsAppBot(tenantId, forceRefresh);
       res.json(status);
     } catch (error: any) {
       console.error("WhatsApp connect error:", error);
@@ -86,10 +122,14 @@ async function startServer() {
     }
   });
 
-  // API Route - Disconnect WhatsApp Bot
+  // API Route - Disconnect WhatsApp Bot (isolated per tenant)
   app.post("/api/whatsapp/disconnect", async (req, res) => {
     try {
-      const status = await disconnectWhatsAppBot();
+      const tenantId = await resolveWhatsAppTenantId(req);
+      if (!tenantId) {
+        return res.status(401).json({ error: "يجب تسجيل الدخول أولاً" });
+      }
+      const status = await disconnectWhatsAppBot(tenantId);
       res.json(status);
     } catch (error: any) {
       console.error("WhatsApp disconnect error:", error);
@@ -97,11 +137,16 @@ async function startServer() {
     }
   });
 
-  // API Route - Send WhatsApp Message & PDF in Background
+  // API Route - Send WhatsApp Message & PDF in Background (isolated per tenant)
   app.post("/api/whatsapp/send", async (req, res) => {
     try {
+      const tenantId = await resolveWhatsAppTenantId(req);
+      if (!tenantId) {
+        return res.status(401).json({ success: false, error: "يجب تسجيل الدخول أولاً" });
+      }
       const { toPhone, message, pdfBase64, pdfFileName } = req.body;
       const result = await sendWhatsAppMessageAndPdf({
+        tenantId,
         toPhone,
         message,
         pdfBase64,
@@ -114,7 +159,7 @@ async function startServer() {
     }
   });
 
-  // Initialize WhatsApp Bot if session exists
+  // Initialize WhatsApp Bot sessions for existing tenants
   initWhatsAppBot();
 
   // API Route - Twilio send WhatsApp proxy
@@ -252,7 +297,7 @@ async function startServer() {
         middlewareMode: true,
         hmr: process.env.DISABLE_HMR === 'true' ? false : undefined,
         watch: {
-          ignored: ['**/whatsapp_session/**', '**/dist/**'],
+          ignored: ['**/whatsapp_session/**', '**/whatsapp_sessions/**', '**/dist/**'],
         },
       },
       appType: "spa",

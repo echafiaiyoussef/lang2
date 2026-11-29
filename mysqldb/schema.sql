@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS `orders` (
   `updated_at` DATETIME(3) NULL,
   INDEX `idx_orders_laundry` (`laundry_id`),
   INDEX `idx_orders_created` (`created_at`),
+  INDEX `idx_orders_laundry_created` (`laundry_id`, `created_at`),
   INDEX `idx_orders_number` (`order_number`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 

@@ -25,12 +25,14 @@ interface WhatsAppBotModalProps {
   isOpen: boolean;
   onClose: () => void;
   onStatusChange?: (status: WhatsAppBotStatus) => void;
+  laundryId?: string;
 }
 
 export const WhatsAppBotModal: React.FC<WhatsAppBotModalProps> = ({
   isOpen,
   onClose,
-  onStatusChange
+  onStatusChange,
+  laundryId
 }) => {
   const [status, setStatus] = useState<WhatsAppBotStatus>({
     isConnected: false,
@@ -53,14 +55,17 @@ export const WhatsAppBotModal: React.FC<WhatsAppBotModalProps> = ({
 
   const pollIntervalRef = useRef<number | null>(null);
 
-  // Sync cloud auto send setting
+  // Sync cloud auto send setting (scoped per laundryId)
   useEffect(() => {
     const fetchAutoSend = async () => {
       try {
+        const settingKey = laundryId
+          ? `laundry_whatsapp_bot_auto_send_${laundryId}`
+          : 'laundry_whatsapp_bot_auto_send';
         const { data } = await supabase
           .from('settings')
           .select('value')
-          .eq('key', 'laundry_whatsapp_bot_auto_send')
+          .eq('key', settingKey)
           .maybeSingle();
         if (data && data.value && typeof data.value.enabled === 'boolean') {
           setAutoSendEnabled(data.value.enabled);
@@ -69,7 +74,7 @@ export const WhatsAppBotModal: React.FC<WhatsAppBotModalProps> = ({
       } catch (e) {}
     };
     fetchAutoSend();
-  }, []);
+  }, [laundryId]);
 
   const fetchStatus = async () => {
     const current = await getWhatsAppBotStatus();
@@ -139,9 +144,13 @@ export const WhatsAppBotModal: React.FC<WhatsAppBotModalProps> = ({
     setAutoSendEnabled(enabled);
     localStorage.setItem('laundry_whatsapp_bot_auto_send', enabled ? 'true' : 'false');
     try {
+      const settingKey = laundryId
+        ? `laundry_whatsapp_bot_auto_send_${laundryId}`
+        : 'laundry_whatsapp_bot_auto_send';
       await supabase.from('settings').upsert({
-        key: 'laundry_whatsapp_bot_auto_send',
+        key: settingKey,
         value: { enabled },
+        laundry_id: laundryId || null,
         updated_at: new Date().toISOString()
       }, { onConflict: 'key' });
     } catch (e) {}
@@ -277,6 +286,13 @@ export const WhatsAppBotModal: React.FC<WhatsAppBotModalProps> = ({
                   </div>
                 )}
               </div>
+
+              {status.error && (
+                <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs font-bold flex items-center justify-center gap-1.5">
+                  <AlertCircle size={14} className="shrink-0" />
+                  <span>{status.error}</span>
+                </div>
+              )}
 
               <div>
                 <button

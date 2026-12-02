@@ -14,7 +14,25 @@ export interface DbResponse<T = any> {
   count?: number;
 }
 
-let inMemoryAccessToken: string | null = null;
+const SESSION_TOKEN_STORAGE_KEY = "laundry_session_token";
+let inMemoryAccessToken: string | null = (() => {
+  try {
+    return typeof sessionStorage !== "undefined"
+      ? sessionStorage.getItem(SESSION_TOKEN_STORAGE_KEY)
+      : null;
+  } catch {
+    return null;
+  }
+})();
+function setClientAccessToken(token: string | null) {
+  inMemoryAccessToken = token;
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      if (token) sessionStorage.setItem(SESSION_TOKEN_STORAGE_KEY, token);
+      else sessionStorage.removeItem(SESSION_TOKEN_STORAGE_KEY);
+    }
+  } catch {}
+}
 type AuthListener = (event: string, session: any) => void;
 const authListeners = new Set<AuthListener>();
 
@@ -170,6 +188,20 @@ class MySQLQueryBuilder implements PromiseLike<DbResponse> {
 
       const json = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (res.status === 401) {
+          setClientAccessToken(null);
+          authListeners.forEach((cb) => cb("SIGNED_OUT", null));
+          return {
+            data: null,
+            error: {
+              message:
+                typeof json?.error === "string"
+                  ? json.error
+                  : json?.error?.message || "يجب تسجيل الدخول للوصول إلى البيانات",
+              code: "AUTH_REQUIRED",
+            },
+          };
+        }
         return {
           data: null,
           error: json?.error
@@ -214,6 +246,9 @@ export const supabase = {
           headers: buildHeaders(),
         });
         const json = await res.json().catch(() => ({ session: null }));
+        if (res.ok && !json.session) {
+          setClientAccessToken(null);
+        }
         return { data: { session: json.session || null }, error: null };
       } catch (err: any) {
         return { data: { session: null }, error: err };
@@ -241,7 +276,18 @@ export const supabase = {
           headers: buildHeaders(),
           body: JSON.stringify(creds),
         });
-        const json = await res.json().catch(() => ({}));
+        const rawText = await res.text();
+        let json: any = {};
+        try {
+          json = rawText ? JSON.parse(rawText) : {};
+        } catch {
+          return {
+            data: { user: null, session: null },
+            error: {
+              message: "لم يرد خادم API ببيانات صالحة (تأكد من تشغيل السيرفر وتهيئة قاعدة بيانات MySQL في .env)",
+            },
+          };
+        }
         if (!res.ok) {
           return {
             data: { user: null, session: null },
@@ -253,8 +299,16 @@ export const supabase = {
             },
           };
         }
+        if (!json?.session) {
+          return {
+            data: { user: null, session: null },
+            error: {
+              message: json?.error || "تعذر إنشاء جلسة الدخول، تأكد من إعداد قاعدة البيانات",
+            },
+          };
+        }
         if (json.session?.access_token) {
-          inMemoryAccessToken = json.session.access_token;
+          setClientAccessToken(json.session.access_token);
         }
         authListeners.forEach((cb) => cb("SIGNED_IN", json.session));
         return { data: { user: json.user, session: json.session }, error: null };
@@ -274,15 +328,24 @@ export const supabase = {
           headers: buildHeaders(),
           body: JSON.stringify(creds),
         });
-        const json = await res.json().catch(() => ({}));
-        if (!res.ok) {
+        const rawText = await res.text();
+        let json: any = {};
+        try {
+          json = rawText ? JSON.parse(rawText) : {};
+        } catch {
+          return {
+            data: { user: null, session: null },
+            error: { message: "استجابة غير صالحة من الخادم" },
+          };
+        }
+        if (!res.ok || !json?.session) {
           return {
             data: { user: null, session: null },
             error: { message: json.error || "فشل تعيين كلمة المرور" },
           };
         }
         if (json.session?.access_token) {
-          inMemoryAccessToken = json.session.access_token;
+          setClientAccessToken(json.session.access_token);
         }
         authListeners.forEach((cb) => cb("SIGNED_IN", json.session));
         return { data: { user: json.user, session: json.session }, error: null };
@@ -379,7 +442,7 @@ export const supabase = {
     },
 
     async signOut() {
-      inMemoryAccessToken = null;
+      setClientAccessToken(null);
       try {
         await fetch("/api/auth/logout", {
           method: "POST",

@@ -1312,18 +1312,17 @@ const App: React.FC = () => {
 
     // Check server-verified MySQL session cookie/token
     localStorage.removeItem('custom_auth_user');
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      if (session) {
-        setSession(session);
-        fetchUserProfile(session.user.id, session);
+    supabase.auth.getSession().then(({ data: { session: serverSession }, error }) => {
+      if (serverSession) {
+        setSession(serverSession);
+        fetchUserProfile(serverSession.user.id, serverSession);
+      } else if (!error && isBrowserOnline()) {
+        localStorage.removeItem('laundry_cached_profile');
+        setSession(null);
+        setUserProfile(null);
+        setDbError(null);
       }
     });
-
-    supabase.from('orders').select('id', { count: 'exact', head: true }).limit(1)
-      .then(({ error }) => {
-        if (error) console.error("MySQL database check failed:", error);
-        else console.log("MySQL database connection established.");
-      });
 
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
       if (event === 'SIGNED_OUT') {
@@ -3317,6 +3316,14 @@ const App: React.FC = () => {
           setIsCategoriesLoaded(true);
         } catch (e) {}
         setDbError(null);
+      } else if (
+        error?.code === 'AUTH_REQUIRED' ||
+        error?.message?.includes('يجب تسجيل الدخول')
+      ) {
+        localStorage.removeItem('laundry_cached_profile');
+        setDbError(null);
+        setSession(null);
+        setUserProfile(null);
       } else {
         setDbError(error.message || "فشل الاتصال بقاعدة البيانات");
       }
@@ -5384,27 +5391,33 @@ const App: React.FC = () => {
   const updateOrderStatus = async (
     id: string, 
     status: OrderStatus, 
-    options?: { skipNotification?: boolean }
+    options?: { skipNotification?: boolean; orderSnapshot?: Order }
   ) => {
     const nowISO = new Date().toISOString();
     const laundryId = userProfile?.laundry_id;
-    let targetOrder: Order | null = null;
-    let previousStatus: OrderStatus | null = null;
+    let targetOrder: Order | null = options?.orderSnapshot || null;
+    let previousStatus: OrderStatus | null = options?.orderSnapshot?.status || null;
 
     setOrders(prev => {
       const target = prev.find(o => o.id === id);
+      let nextOrders: Order[];
       if (target) {
         targetOrder = target;
         previousStatus = target.status;
         const updated = { ...target, status, updated_at: nowISO };
-        const nextOrders = prev.map(o => o.id === id ? updated : o);
-        try {
-          if (laundryId) localStorage.setItem(`laundry_orders_${laundryId}`, JSON.stringify(nextOrders));
-          localStorage.setItem('laundry_orders', JSON.stringify(nextOrders));
-        } catch (e) {}
-        return nextOrders;
+        nextOrders = prev.map(o => o.id === id ? updated : o);
+      } else if (options?.orderSnapshot) {
+        const updated = { ...options.orderSnapshot, status, updated_at: nowISO };
+        targetOrder = updated;
+        nextOrders = [updated, ...prev];
+      } else {
+        return prev;
       }
-      return prev;
+      try {
+        if (laundryId) localStorage.setItem(`laundry_orders_${laundryId}`, JSON.stringify(nextOrders));
+        localStorage.setItem('laundry_orders', JSON.stringify(nextOrders));
+      } catch (e) {}
+      return nextOrders;
     });
 
     if (isBrowserOnline()) {
@@ -6114,6 +6127,9 @@ const App: React.FC = () => {
       if (!order) {
         if (raw.length >= 3) {
           playScannerBeep('error');
+          window.dispatchEvent(new CustomEvent('hardware-qr-scan-error', {
+            detail: { code: raw }
+          }));
           setToastNotification({
             type: 'error',
             message: `لم يتم العثور على طلب مطابق للرمز الممسوح: "${raw.length > 25 ? raw.slice(0, 25) + '...' : raw}"`
@@ -6126,7 +6142,7 @@ const App: React.FC = () => {
       playScannerBeep('success');
 
       // Update order status to Ready
-      await updateOrderStatus(order.id, 'Ready', { skipNotification: true });
+      await updateOrderStatus(order.id, 'Ready', { skipNotification: true, orderSnapshot: order });
       const updatedOrder: Order = { ...order, status: 'Ready' };
 
       // Send automated WhatsApp notification with invoice PDF (matching camera scan!)
@@ -7035,7 +7051,10 @@ const App: React.FC = () => {
           <Database size={48} className="mx-auto text-red-500 mb-4" />
           <h2 className="text-xl font-black mb-4">خطأ في الاتصال</h2>
           <p className="text-slate-500 mb-8">{dbError}</p>
-          <button onClick={() => window.location.reload()} className="bg-indigo-600 text-white px-8 py-3 rounded-xl font-bold">تحديث الصفحة</button>
+          <div className="flex items-center justify-center gap-3 flex-wrap">
+            <button onClick={() => window.location.reload()} className="bg-indigo-600 text-white px-8 py-3 rounded-xl font-bold cursor-pointer">تحديث الصفحة</button>
+            <button onClick={handleLogout} className="bg-slate-100 hover:bg-slate-200 text-slate-700 px-6 py-3 rounded-xl font-bold cursor-pointer">تسجيل الخروج</button>
+          </div>
         </div>
       </div>
     );

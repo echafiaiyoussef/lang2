@@ -18,7 +18,13 @@ import {
 const SESSION_COOKIE_NAME = "laundry_session";
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const SESSION_SECRET =
-  process.env.AUTH_SESSION_SECRET || crypto.randomBytes(32).toString("hex");
+  process.env.AUTH_SESSION_SECRET ||
+  crypto
+    .createHash("sha256")
+    .update(
+      `ghasil-session:${process.env.MYSQL_HOST || "local"}:${process.env.MYSQL_DATABASE || "laundry_pos"}:${process.env.MYSQL_USER || "root"}:${process.env.MYSQL_PASSWORD || "fallback"}`
+    )
+    .digest("hex");
 
 export interface AuthSessionUser {
   id: string;

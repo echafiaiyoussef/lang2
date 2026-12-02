@@ -45,11 +45,14 @@ export const Auth: React.FC<AuthProps> = ({ onAuthSuccess, onBackToLanding }) =>
         if (claimPassword.trim() !== claimConfirm.trim()) {
           throw new Error('كلمتا المرور غير متطابقتين');
         }
-        const { error: claimErr } = await supabase.auth.claimPassword({
+        const { data: claimData, error: claimErr } = await supabase.auth.claimPassword({
           email: email.trim(),
           password: claimPassword.trim(),
         });
         if (claimErr) throw claimErr;
+        if (!claimData?.session) {
+          throw new Error('تعذر تفعيل الجلسة، يرجى المحاولة مرة أخرى');
+        }
         setNeedsClaim(false);
         onAuthSuccess();
         return;
@@ -87,7 +90,7 @@ export const Auth: React.FC<AuthProps> = ({ onAuthSuccess, onBackToLanding }) =>
         alert('تم إنشاء حساب المغسلة وتفعيل الباقة التجريبية بنجاح! يمكنك تسجيل الدخول الآن.');
         setIsSignUp(false);
       } else {
-        const { error: signInError } = await supabase.auth.signInWithPassword({
+        const { data: signInData, error: signInError } = await supabase.auth.signInWithPassword({
           email: email.trim(),
           password: password.trim(),
         });
@@ -101,6 +104,9 @@ export const Auth: React.FC<AuthProps> = ({ onAuthSuccess, onBackToLanding }) =>
             return;
           }
           throw signInError;
+        }
+        if (!signInData?.session) {
+          throw new Error('تعذر إنشاء جلسة الدخول، تأكد من إعداد قاعدة البيانات');
         }
 
         localStorage.removeItem('custom_auth_user');

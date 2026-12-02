@@ -38,12 +38,75 @@ export const playScannerBeep = (type: 'success' | 'error' = 'success') => {
   }
 };
 
-// Normalize Arabic/Persian digits to standard Western digits
+// Normalize Arabic/Persian digits and strip invisible directional markers
 export const normalizeArabicDigits = (str: string): string => {
   if (!str) return '';
   return str
+    .replace(/[\u200B-\u200F\u202A-\u202E\uFEFF]/g, '')
     .replace(/[٠-٩]/g, d => '0123456789'['٠١٢٣٤٥٦٧٨٩'.indexOf(d)])
     .replace(/[۰-۹]/g, d => '0123456789'['۰۱۲۳۴۵۶۷۸۹'.indexOf(d)]);
+};
+
+// Extract all plausible order numbers and UUIDs from scanned QR/barcode/manual text
+const extractScannedCandidates = (normalizedText: string): {
+  orderCandidates: string[];
+  uuidCandidates: string[];
+} => {
+  const orderSet = new Set<string>();
+  const uuidSet = new Set<string>();
+
+  const addOrderVariant = (val: string) => {
+    const cleaned = val.trim().replace(/^#+/, '').trim();
+    if (!cleaned) return;
+    orderSet.add(cleaned);
+
+    // If formatted like ORD-46024, also keep 46024; if plain digits like 46024, also keep ORD-46024
+    const ordPrefixMatch = cleaned.match(/^ORD[-_]?([a-zA-Z0-9_-]+)$/i);
+    if (ordPrefixMatch && ordPrefixMatch[1]) {
+      orderSet.add(`ORD-${ordPrefixMatch[1]}`);
+      orderSet.add(ordPrefixMatch[1]);
+    } else if (/^\d{2,}$/.test(cleaned)) {
+      orderSet.add(`ORD-${cleaned}`);
+    }
+  };
+
+  // 1. Direct single-line input / 1D barcode value (e.g., "ORD-46024" or "#46024" or "46024")
+  if (!normalizedText.includes('\n') && normalizedText.length <= 80) {
+    addOrderVariant(normalizedText);
+  }
+
+  // 2. Explicit Invoice/Order label pattern (do NOT strip "ORD-" prefix!)
+  const labelMatch = normalizedText.match(
+    /(?:رقم\s*الفاتورة|رقم\s*الطلب|الفاتورة|الطلب|فاتورة|Invoice(?:\s*(?:No|Number))?|Order(?:\s*(?:No|Number))?)\s*[:：\-]?\s*#?\s*([a-zA-Z0-9_-]+)/i
+  );
+  if (labelMatch && labelMatch[1]) {
+    addOrderVariant(labelMatch[1]);
+  }
+
+  // 3. Explicit #token pattern (e.g., "#ORD-46024" or "#1005")
+  const hashMatches = normalizedText.matchAll(/#\s*([a-zA-Z0-9_-]+)/g);
+  for (const m of hashMatches) {
+    if (m[1]) addOrderVariant(m[1]);
+  }
+
+  // 4. Explicit ORD-... token anywhere in text
+  const ordMatches = normalizedText.matchAll(/\b(ORD[-_]?[a-zA-Z0-9_-]+)\b/gi);
+  for (const m of ordMatches) {
+    if (m[1]) addOrderVariant(m[1]);
+  }
+
+  // 5. UUIDs anywhere in text (e.g., "معرف الطلب: <uuid>")
+  const uuidMatches = normalizedText.matchAll(
+    /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi
+  );
+  for (const m of uuidMatches) {
+    if (m[0]) uuidSet.add(m[0].toLowerCase());
+  }
+
+  return {
+    orderCandidates: Array.from(orderSet),
+    uuidCandidates: Array.from(uuidSet)
+  };
 };
 
 // Match order from scanned code (single order number, invoice QR text, or product tag)
@@ -54,58 +117,84 @@ export const matchOrderFromScannedCode = async (
   const normalized = normalizeArabicDigits(rawScannedText || '').trim();
   if (!normalized) return null;
 
-  // 1. Direct match with order_number or id
-  let target = orders.find(o => 
-    o.order_number === normalized || 
-    o.id === normalized ||
-    o.order_number.toLowerCase() === normalized.toLowerCase()
-  );
-  if (target) return target;
+  const { orderCandidates, uuidCandidates } = extractScannedCandidates(normalized);
 
-  // 2. Extract number from pattern like #1234 or رقم الفاتورة: #1234 or رقم الفاتورة: 1234
-  const invoiceNumMatch = 
-    normalized.match(/(?:رقم الفاتورة|الطلب|فاتورة|Invoice|Order|ORD)[^\d#]*#?\s*([a-zA-Z0-9_-]+)/i) ||
-    normalized.match(/#\s*([a-zA-Z0-9_-]+)/);
-
-  if (invoiceNumMatch && invoiceNumMatch[1]) {
-    const extractedNumber = invoiceNumMatch[1].trim();
-    target = orders.find(o => 
-      o.order_number === extractedNumber || 
-      o.order_number.endsWith(extractedNumber)
-    );
-    if (target) return target;
+  // 1. Exact ID or UUID match in memory
+  for (const uid of uuidCandidates) {
+    const foundById = orders.find(o => (o.id || '').toLowerCase() === uid);
+    if (foundById) return foundById;
   }
 
-  // 3. Match UUID pattern
-  const uuidMatch = normalized.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-  if (uuidMatch) {
-    target = orders.find(o => o.id === uuidMatch[0]);
-    if (target) return target;
+  // 2. Exact order_number match (case-insensitive, handling optional "#" / "ORD-" prefix)
+  for (const cand of orderCandidates) {
+    const candLower = cand.toLowerCase();
+    const candNoPrefix = candLower.replace(/^ord[-_]?/, '');
+    const found = orders.find(o => {
+      const ordNum = (o.order_number || '').trim().replace(/^#+/, '').toLowerCase();
+      const ordId = (o.id || '').trim().toLowerCase();
+      if (!ordNum && !ordId) return false;
+      if (ordNum === candLower || ordId === candLower) return true;
+      if (candNoPrefix.length >= 2 && ordNum.replace(/^ord[-_]?/, '') === candNoPrefix) {
+        return true;
+      }
+      return false;
+    });
+    if (found) return found;
   }
 
-  // 4. Match if any order's order_number exists as a distinct token or substring
+  // 3. Substring match if any loaded order's order_number (>= 3 chars) appears inside scanned QR text
+  const normalizedLower = normalized.toLowerCase();
   for (const ord of orders) {
-    if (ord.order_number && ord.order_number.length >= 2) {
-      if (normalized.includes(ord.order_number)) {
-        return ord;
+    const ordNum = (ord.order_number || '').trim();
+    if (ordNum.length >= 3 && normalizedLower.includes(ordNum.toLowerCase())) {
+      return ord;
+    }
+  }
+
+  // 4. Fallback MySQL/Supabase lookup for older orders not loaded in local memory
+  try {
+    const orParts: string[] = [];
+    for (const cand of orderCandidates.slice(0, 6)) {
+      // Remove commas so backend .or() comma splitter stays valid
+      const safe = cand.replace(/,/g, '').trim();
+      if (safe) {
+        orParts.push(`order_number.eq.${safe}`);
       }
     }
-  }
+    for (const uid of uuidCandidates.slice(0, 2)) {
+      orParts.push(`id.eq.${uid}`);
+    }
 
-  // 5. Fallback Supabase lookup for older orders not loaded in local memory
-  try {
-    const searchKey = invoiceNumMatch ? invoiceNumMatch[1] : normalized;
-    const { data } = await supabase
-      .from('orders')
-      .select('*')
-      .or(`order_number.eq.${searchKey},id.eq.${searchKey}`)
-      .limit(1);
+    if (orParts.length > 0) {
+      const { data } = await supabase
+        .from('orders')
+        .select('*')
+        .or(orParts.join(','))
+        .limit(1);
 
-    if (data && data.length > 0) {
-      return data[0] as Order;
+      if (data && data.length > 0) {
+        return data[0] as Order;
+      }
+    }
+
+    // Secondary fuzzy fallback (e.g. partial numeric order number)
+    const primaryDigits = orderCandidates.find(c => /^[a-zA-Z0-9_-]{3,}$/.test(c));
+    if (primaryDigits) {
+      const safe = primaryDigits.replace(/[,%_]/g, '');
+      if (safe.length >= 3) {
+        const { data } = await supabase
+          .from('orders')
+          .select('*')
+          .or(`order_number.ilike.%${safe}%`)
+          .limit(1);
+
+        if (data && data.length > 0) {
+          return data[0] as Order;
+        }
+      }
     }
   } catch (e) {
-    console.warn("Hardware scanner Supabase order lookup failed:", e);
+    console.warn("Scanner DB order lookup failed:", e);
   }
 
   return null;
@@ -118,12 +207,40 @@ export interface HardwareScannerListenerOptions {
   maxKeyIntervalMs?: number;
 }
 
+const MODIFIER_KEYS = new Set([
+  'Shift',
+  'Control',
+  'Alt',
+  'Meta',
+  'CapsLock',
+  'NumLock',
+  'ScrollLock',
+  'AltGraph'
+]);
+
+const clearPollutedInputTail = (targetElement: EventTarget | null | undefined, scanned: string) => {
+  if (!targetElement || !(targetElement as HTMLElement).tagName) return;
+  const el = targetElement as HTMLInputElement | HTMLTextAreaElement;
+  if (typeof el.value !== 'string' || !el.value.endsWith(scanned)) return;
+
+  const nextVal = el.value.slice(0, -scanned.length);
+  const proto =
+    el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+  const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+  if (nativeSetter) {
+    nativeSetter.call(el, nextVal);
+  } else {
+    el.value = nextVal;
+  }
+  el.dispatchEvent(new Event('input', { bubbles: true }));
+};
+
 export const setupHardwareBarcodeScannerListener = (options: HardwareScannerListenerOptions) => {
-  const { onScan, minChars = 3, maxKeyIntervalMs = 65 } = options;
+  const { onScan, minChars = 3, maxKeyIntervalMs = 95 } = options;
 
   let buffer = '';
   let lastKeyTime = 0;
-  let timer: any = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
   let rapidKeystrokeCount = 0;
 
   const resetBuffer = () => {
@@ -140,15 +257,8 @@ export const setupHardwareBarcodeScannerListener = (options: HardwareScannerList
     const count = rapidKeystrokeCount;
     resetBuffer();
 
-    // Check if the burst had scanner-like characteristics
     if (scanned.length >= minChars && count >= 2) {
-      // If an input was active and polluted by the scanner gun, clean it up
-      if (targetElement && (targetElement as HTMLElement).tagName) {
-        const el = targetElement as HTMLInputElement | HTMLTextAreaElement;
-        if (el && typeof el.value === 'string' && el.value.endsWith(scanned)) {
-          el.value = el.value.slice(0, -scanned.length);
-        }
-      }
+      clearPollutedInputTail(targetElement, scanned);
       onScan(scanned);
     }
   };
@@ -159,14 +269,18 @@ export const setupHardwareBarcodeScannerListener = (options: HardwareScannerList
       return;
     }
 
+    // Do not skew inter-character timing when scanner sends Shift for uppercase/symbols
+    if (MODIFIER_KEYS.has(e.key)) {
+      return;
+    }
+
     const now = Date.now();
     const diff = now - lastKeyTime;
     lastKeyTime = now;
 
-    // Check if key is Enter (hardware scanner terminator)
-    if (e.key === 'Enter' || e.keyCode === 13) {
+    // Hardware scanner terminator (Enter or Tab after rapid burst)
+    if (e.key === 'Enter' || e.key === 'Tab' || e.keyCode === 13) {
       if (buffer.length >= minChars && rapidKeystrokeCount >= 2) {
-        // Prevent form submission / default enter action if it was a hardware scanner burst
         e.preventDefault();
         e.stopPropagation();
         processBuffer(e.target);
@@ -185,12 +299,11 @@ export const setupHardwareBarcodeScannerListener = (options: HardwareScannerList
       rapidKeystrokeCount++;
       buffer += e.key;
     } else {
-      // If delay was longer than scanner speed, reset to new potential scan
       buffer = e.key;
       rapidKeystrokeCount = 1;
     }
 
-    // Fallback timer: in case the scanner doesn't send Enter or sends Tab
+    // Fallback timer: in case the scanner doesn't send Enter/Tab
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
       if (buffer.length >= minChars && rapidKeystrokeCount >= 3) {
@@ -198,7 +311,7 @@ export const setupHardwareBarcodeScannerListener = (options: HardwareScannerList
       } else {
         resetBuffer();
       }
-    }, 120);
+    }, 140);
   };
 
   window.addEventListener('keydown', handleKeyDown, true);

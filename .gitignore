@@ -11,7 +11,11 @@ node_modules
 dist
 dist-ssr
 *.local
+.env
+.env.*
+!.env.example
 whatsapp_session
+whatsapp_sessions
 
 # Editor directories and files
 .vscode/*

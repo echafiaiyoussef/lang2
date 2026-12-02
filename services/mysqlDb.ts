@@ -130,12 +130,15 @@ export function getMySQLPool(): Pool {
     );
   }
   if (!pool) {
+    const sslFlag = String(process.env.MYSQL_SSL || "").trim().toLowerCase();
+    const useSsl = sslFlag === "true" || sslFlag === "1";
     pool = mysql.createPool({
       host: process.env.MYSQL_HOST || "127.0.0.1",
       port: Number(process.env.MYSQL_PORT || 3306),
       user: process.env.MYSQL_USER,
       password: process.env.MYSQL_PASSWORD || "",
       database: process.env.MYSQL_DATABASE || "laundry_pos",
+      ...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
       waitForConnections: true,
       connectionLimit: 10,
       charset: "utf8mb4",

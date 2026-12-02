@@ -7061,7 +7061,7 @@ const App: React.FC = () => {
   }
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#F3F4F6]">
+    <div className="min-h-screen flex flex-col bg-[#F3F4F6] overflow-x-clip">
       {/* Persistent Offline & Sync Status Banner at the top of the entire screen */}
       <OfflineBar 
         laundryId={userProfile?.laundry_id} 
@@ -7353,7 +7353,7 @@ const App: React.FC = () => {
         )}
 
         {/* Main Container */}
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 overflow-y-auto no-print pb-28 md:pb-8">
+        <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 overflow-y-auto overflow-x-hidden no-print pb-28 md:pb-8">
         <header className="flex flex-col lg:flex-row lg:items-center justify-between gap-6 mb-8">
           <div><h2 className="text-2xl font-black text-slate-900">{navItems.find(n => n.id === activeTab)?.label}</h2><p className="text-slate-500 text-sm font-medium">{new Date().toLocaleDateString('ar-SA', { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' })}</p></div>
           <div className="flex items-center gap-4">

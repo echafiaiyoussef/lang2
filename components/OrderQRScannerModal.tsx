@@ -1,10 +1,11 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import jsQR from 'jsqr';
 import {
-  MultiFormatReader,
   BarcodeFormat,
   DecodeHintType,
-  HTMLCanvasElementLuminanceSource,
+  RGBLuminanceSource,
+  QRCodeReader,
+  MultiFormatOneDReader,
   BinaryBitmap,
   HybridBinarizer,
   GlobalHistogramBinarizer
@@ -79,8 +80,10 @@ export const OrderQRScannerModal: React.FC<OrderQRScannerModalProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const animFrameRef = useRef<number | null>(null);
-  const zxingReaderRef = useRef<MultiFormatReader | null>(null);
+  const qrReaderRef = useRef<QRCodeReader | null>(null);
+  const oneDReaderRef = useRef<MultiFormatOneDReader | null>(null);
   const nativeDetectorRef = useRef<any>(null);
+  const frameCounterRef = useRef<number>(0);
   const isMountedRef = useRef<boolean>(true);
   const isOpenRef = useRef<boolean>(isOpen);
   isOpenRef.current = isOpen;
@@ -110,15 +113,15 @@ export const OrderQRScannerModal: React.FC<OrderQRScannerModalProps> = ({
     waUrl?: string;
   } | null>(null);
 
-  // Initialize ZXing MultiFormatReader & optional native BarcodeDetector once
+  // Initialize lightweight QRCodeReader, 1D reader, and optional native BarcodeDetector once
   useEffect(() => {
     isMountedRef.current = true;
-    const reader = new MultiFormatReader();
-    const hints = new Map();
-    hints.set(DecodeHintType.POSSIBLE_FORMATS, SUPPORTED_ZXING_FORMATS);
-    hints.set(DecodeHintType.TRY_HARDER, true);
-    reader.setHints(hints);
-    zxingReaderRef.current = reader;
+    qrReaderRef.current = new QRCodeReader();
+
+    const oneDHints = new Map();
+    oneDHints.set(DecodeHintType.POSSIBLE_FORMATS, SUPPORTED_ZXING_FORMATS.filter(f => f !== BarcodeFormat.QR_CODE));
+    oneDHints.set(DecodeHintType.TRY_HARDER, true);
+    oneDReaderRef.current = new MultiFormatOneDReader(oneDHints);
 
     const initNativeDetector = async () => {
       try {
@@ -139,83 +142,108 @@ export const OrderQRScannerModal: React.FC<OrderQRScannerModalProps> = ({
 
     return () => {
       isMountedRef.current = false;
-      try {
-        zxingReaderRef.current?.reset();
-      } catch {}
+      try { qrReaderRef.current?.reset(); } catch {}
+      try { oneDReaderRef.current?.reset(); } catch {}
     };
   }, []);
 
-  const tryDecodeZXing = (reader: MultiFormatReader, targetCanvas: HTMLCanvasElement): string | null => {
+  const rgbaToLuminance = (rgba: Uint8ClampedArray, w: number, h: number): Uint8ClampedArray => {
+    const lums = new Uint8ClampedArray(w * h);
+    for (let i = 0, j = 0; i < rgba.length; i += 4, j++) {
+      lums[j] = (306 * rgba[i] + 601 * rgba[i + 1] + 117 * rgba[i + 2] + 512) >> 10;
+    }
+    return lums;
+  };
+
+  const tryDecodeQRFromRgba = (rgba: Uint8ClampedArray, w: number, h: number): string | null => {
+    // Fast jsQR check (normal + inverted)
     try {
-      const source = new HTMLCanvasElementLuminanceSource(targetCanvas);
+      const qr = jsQR(rgba, w, h, { inversionAttempts: 'attemptBoth' });
+      if (qr && qr.data && qr.data.trim()) return qr.data.trim();
+    } catch {}
+
+    // Dedicated ZXing QRCodeReader fallback (Hybrid then GlobalHistogram)
+    const qrReader = qrReaderRef.current;
+    if (qrReader) {
+      const src = new RGBLuminanceSource(rgbaToLuminance(rgba, w, h), w, h);
       try {
-        const hybridRes = reader.decodeWithState(new BinaryBitmap(new HybridBinarizer(source)));
-        const txt = hybridRes?.getText?.();
+        const res = qrReader.decode(new BinaryBitmap(new HybridBinarizer(src)));
+        const txt = res?.getText?.();
         if (txt && txt.trim()) return txt.trim();
       } catch {
-        // Fallback to GlobalHistogramBinarizer (handles 1D thermal barcodes & uneven lighting well)
-        const globalRes = reader.decodeWithState(new BinaryBitmap(new GlobalHistogramBinarizer(source)));
-        const txt = globalRes?.getText?.();
-        if (txt && txt.trim()) return txt.trim();
+        try {
+          const res2 = qrReader.decode(new BinaryBitmap(new GlobalHistogramBinarizer(src)));
+          const txt2 = res2?.getText?.();
+          if (txt2 && txt2.trim()) return txt2.trim();
+        } catch {}
       }
-    } catch {
-      // Not found
     }
     return null;
   };
 
-  // Decode both 1D barcodes (CODE128, etc.) and 2D QR codes from a rendered canvas (and optional live video element)
+  const tryDecode1DFromRgba = (rgba: Uint8ClampedArray, w: number, h: number): string | null => {
+    const oneD = oneDReaderRef.current;
+    if (!oneD) return null;
+    const src = new RGBLuminanceSource(rgbaToLuminance(rgba, w, h), w, h);
+    try {
+      const res = oneD.decode(new BinaryBitmap(new HybridBinarizer(src)));
+      const txt = res?.getText?.();
+      if (txt && txt.trim()) return txt.trim();
+    } catch {
+      try {
+        const res2 = oneD.decode(new BinaryBitmap(new GlobalHistogramBinarizer(src)));
+        const txt2 = res2?.getText?.();
+        if (txt2 && txt2.trim()) return txt2.trim();
+      } catch {}
+    }
+    return null;
+  };
+
+  // Decode both QR codes and 1D barcodes from rendered canvas (and optional live video)
   const decodeFromCanvas = useCallback(async (
     canvas: HTMLCanvasElement,
-    liveVideo?: HTMLVideoElement | null
+    liveVideo?: HTMLVideoElement | null,
+    forceAll = false
   ): Promise<string | null> => {
     if (canvas.width === 0 || canvas.height === 0) return null;
 
-    // 1. Native hardware-accelerated BarcodeDetector (run on liveVideo if available for full-res accuracy)
+    // 1. Native hardware-accelerated BarcodeDetector with 250ms timeout guard
     if (nativeDetectorRef.current) {
       try {
         const sourceEl = liveVideo || canvas;
-        const detected = await nativeDetectorRef.current.detect(sourceEl);
+        const detected = await Promise.race<any>([
+          nativeDetectorRef.current.detect(sourceEl),
+          new Promise<null>(resolve => setTimeout(() => resolve(null), 250))
+        ]);
         if (Array.isArray(detected) && detected.length > 0) {
           const firstVal = detected.find((d: any) => d?.rawValue && String(d.rawValue).trim())?.rawValue;
           if (firstVal) return String(firstVal).trim();
         }
-      } catch {
-        // Fallback below
-      }
+      } catch {}
     }
 
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return null;
 
-    // 2. jsQR on full frame (with both normal & inverted support)
+    // 2. Single getImageData readback for full frame QR decode
+    let fullData: ImageData | null = null;
     try {
-      const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      const qr = jsQR(imageData.data, imageData.width, imageData.height, {
-        inversionAttempts: 'attemptBoth'
-      });
-      if (qr && qr.data && qr.data.trim()) {
-        return qr.data.trim();
-      }
-    } catch {
-      // Continue
-    }
+      fullData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+      const qrHit = tryDecodeQRFromRgba(fullData.data, fullData.width, fullData.height);
+      if (qrHit) return qrHit;
+    } catch {}
 
-    // 3. ZXing MultiFormatReader on full frame
-    const reader = zxingReaderRef.current;
-    if (reader) {
-      const fullHit = tryDecodeZXing(reader, canvas);
-      if (fullHit) return fullHit;
-    }
+    // 3. Center target crop pass (86%x80% preserves quiet zones around QR & 1D barcodes)
+    frameCounterRef.current += 1;
+    const run1D = forceAll || frameCounterRef.current % 2 === 0;
 
-    // 4. Center target crop pass (88%x82% preserves quiet-zone margins around QR & 1D barcodes)
     try {
       if (!cropCanvasRef.current) {
         cropCanvasRef.current = document.createElement('canvas');
       }
       const cropCanvas = cropCanvasRef.current;
-      const cw = Math.max(200, Math.floor(canvas.width * 0.88));
-      const ch = Math.max(200, Math.floor(canvas.height * 0.82));
+      const cw = Math.max(200, Math.floor(canvas.width * 0.86));
+      const ch = Math.max(200, Math.floor(canvas.height * 0.80));
       const sx = Math.max(0, Math.floor((canvas.width - cw) / 2));
       const sy = Math.max(0, Math.floor((canvas.height - ch) / 2));
       cropCanvas.width = cw;
@@ -223,22 +251,21 @@ export const OrderQRScannerModal: React.FC<OrderQRScannerModalProps> = ({
       const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
       if (cropCtx) {
         cropCtx.drawImage(canvas, sx, sy, cw, ch, 0, 0, cw, ch);
-
         const cropData = cropCtx.getImageData(0, 0, cw, ch);
-        const cropQr = jsQR(cropData.data, cropData.width, cropData.height, {
-          inversionAttempts: 'attemptBoth'
-        });
-        if (cropQr && cropQr.data && cropQr.data.trim()) {
-          return cropQr.data.trim();
-        }
 
-        if (reader) {
-          const cropHit = tryDecodeZXing(reader, cropCanvas);
-          if (cropHit) return cropHit;
+        const cropQrHit = tryDecodeQRFromRgba(cropData.data, cw, ch);
+        if (cropQrHit) return cropQrHit;
+
+        if (run1D) {
+          const oneDCropHit = tryDecode1DFromRgba(cropData.data, cw, ch);
+          if (oneDCropHit) return oneDCropHit;
         }
       }
-    } catch {
-      // Not found in crop either
+    } catch {}
+
+    if (run1D && fullData) {
+      const oneDFullHit = tryDecode1DFromRgba(fullData.data, fullData.width, fullData.height);
+      if (oneDFullHit) return oneDFullHit;
     }
 
     return null;
@@ -356,6 +383,7 @@ export const OrderQRScannerModal: React.FC<OrderQRScannerModalProps> = ({
 
     isProcessingRef.current = true;
     isScanningRef.current = false;
+    setManualInput(raw);
     setIsProcessing(true);
     setIsScanning(false);
     setCameraError(null);
@@ -593,7 +621,7 @@ export const OrderQRScannerModal: React.FC<OrderQRScannerModalProps> = ({
       if (!ctx) throw new Error('تعذر معالجة الصورة');
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
-      const code = await decodeFromCanvas(canvas);
+      const code = await decodeFromCanvas(canvas, null, true);
       setIsProcessing(false);
       if (code) {
         await handleCodeFound(code);

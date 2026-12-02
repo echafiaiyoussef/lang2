@@ -97,6 +97,8 @@ export const OrderQRScannerModal: React.FC<OrderQRScannerModalProps> = ({
 
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
+  const facingModeRef = useRef<'environment' | 'user'>(facingMode);
+  facingModeRef.current = facingMode;
   const [isScanning, setIsScanning] = useState<boolean>(true);
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
   const [torchSupported, setTorchSupported] = useState<boolean>(false);
@@ -271,12 +273,8 @@ export const OrderQRScannerModal: React.FC<OrderQRScannerModalProps> = ({
     return null;
   }, []);
 
-  // Stop camera stream
+  // Stop camera stream (never cancel scanFrame RAF loop here; scanFrame effect owns animFrameRef)
   const stopCamera = useCallback(() => {
-    if (animFrameRef.current) {
-      cancelAnimationFrame(animFrameRef.current);
-      animFrameRef.current = null;
-    }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach(track => {
         try { track.stop(); } catch {}
@@ -291,7 +289,8 @@ export const OrderQRScannerModal: React.FC<OrderQRScannerModalProps> = ({
   }, []);
 
   // Start camera stream
-  const startCamera = useCallback(async (mode: 'environment' | 'user' = facingMode) => {
+  const startCamera = useCallback(async (modeOverride?: 'environment' | 'user') => {
+    const mode = modeOverride || facingModeRef.current;
     stopCamera();
     setCameraError(null);
     setIsScanning(true);
@@ -342,6 +341,7 @@ export const OrderQRScannerModal: React.FC<OrderQRScannerModalProps> = ({
         videoRef.current.srcObject = stream;
         videoRef.current.setAttribute('playsinline', 'true');
         await videoRef.current.play();
+        lastDecodeAtRef.current = 0;
       }
     } catch (err: any) {
       console.warn("Camera start error:", err);
@@ -353,7 +353,7 @@ export const OrderQRScannerModal: React.FC<OrderQRScannerModalProps> = ({
         setCameraError(err.message || "تعذر تشغيل الكاميرا حالياً.");
       }
     }
-  }, [facingMode, stopCamera]);
+  }, [stopCamera]);
 
   // Toggle mobile camera flashlight
   const toggleTorch = async () => {
@@ -638,6 +638,7 @@ export const OrderQRScannerModal: React.FC<OrderQRScannerModalProps> = ({
   // Switch between front and rear camera
   const toggleFacingMode = () => {
     const nextMode = facingMode === 'environment' ? 'user' : 'environment';
+    facingModeRef.current = nextMode;
     setFacingMode(nextMode);
     startCamera(nextMode);
   };

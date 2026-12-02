@@ -48,31 +48,21 @@ interface OrderQRScannerModalProps {
 }
 
 const SUPPORTED_ZXING_FORMATS = [
-  BarcodeFormat.CODE_128,
   BarcodeFormat.QR_CODE,
+  BarcodeFormat.CODE_128,
   BarcodeFormat.CODE_39,
-  BarcodeFormat.CODE_93,
   BarcodeFormat.EAN_13,
   BarcodeFormat.EAN_8,
-  BarcodeFormat.UPC_A,
-  BarcodeFormat.UPC_E,
-  BarcodeFormat.ITF,
-  BarcodeFormat.CODABAR,
-  BarcodeFormat.DATA_MATRIX
+  BarcodeFormat.UPC_A
 ];
 
 const DESIRED_NATIVE_FORMATS = [
   'qr_code',
   'code_128',
   'code_39',
-  'code_93',
   'ean_13',
   'ean_8',
-  'upc_a',
-  'upc_e',
-  'itf',
-  'codabar',
-  'data_matrix'
+  'upc_a'
 ];
 
 export const OrderQRScannerModal: React.FC<OrderQRScannerModalProps> = ({
@@ -174,14 +164,18 @@ export const OrderQRScannerModal: React.FC<OrderQRScannerModalProps> = ({
     return null;
   };
 
-  // Decode both 1D barcodes (CODE128, etc.) and 2D QR codes from a rendered canvas
-  const decodeFromCanvas = useCallback(async (canvas: HTMLCanvasElement): Promise<string | null> => {
+  // Decode both 1D barcodes (CODE128, etc.) and 2D QR codes from a rendered canvas (and optional live video element)
+  const decodeFromCanvas = useCallback(async (
+    canvas: HTMLCanvasElement,
+    liveVideo?: HTMLVideoElement | null
+  ): Promise<string | null> => {
     if (canvas.width === 0 || canvas.height === 0) return null;
 
-    // 1. Native hardware-accelerated BarcodeDetector (supports 1D + 2D in Chromium/Android)
+    // 1. Native hardware-accelerated BarcodeDetector (run on liveVideo if available for full-res accuracy)
     if (nativeDetectorRef.current) {
       try {
-        const detected = await nativeDetectorRef.current.detect(canvas);
+        const sourceEl = liveVideo || canvas;
+        const detected = await nativeDetectorRef.current.detect(sourceEl);
         if (Array.isArray(detected) && detected.length > 0) {
           const firstVal = detected.find((d: any) => d?.rawValue && String(d.rawValue).trim())?.rawValue;
           if (firstVal) return String(firstVal).trim();
@@ -214,14 +208,14 @@ export const OrderQRScannerModal: React.FC<OrderQRScannerModalProps> = ({
       if (fullHit) return fullHit;
     }
 
-    // 4. Center target crop pass (helps small thermal clothing-tag QR & 1D barcodes)
+    // 4. Center target crop pass (88%x82% preserves quiet-zone margins around QR & 1D barcodes)
     try {
       if (!cropCanvasRef.current) {
         cropCanvasRef.current = document.createElement('canvas');
       }
       const cropCanvas = cropCanvasRef.current;
-      const cw = Math.max(180, Math.floor(canvas.width * 0.72));
-      const ch = Math.max(180, Math.floor(canvas.height * 0.62));
+      const cw = Math.max(200, Math.floor(canvas.width * 0.88));
+      const ch = Math.max(200, Math.floor(canvas.height * 0.82));
       const sx = Math.max(0, Math.floor((canvas.width - cw) / 2));
       const sy = Math.max(0, Math.floor((canvas.height - ch) / 2));
       cropCanvas.width = cw;
@@ -465,7 +459,7 @@ export const OrderQRScannerModal: React.FC<OrderQRScannerModalProps> = ({
           ) {
             lastDecodeAtRef.current = now;
             const maxDim = Math.max(video.videoWidth, video.videoHeight);
-            const scale = Math.min(1, 1280 / maxDim);
+            const scale = Math.min(1, 960 / maxDim);
             const targetW = Math.max(1, Math.round(video.videoWidth * scale));
             const targetH = Math.max(1, Math.round(video.videoHeight * scale));
             canvas.width = targetW;
@@ -475,7 +469,7 @@ export const OrderQRScannerModal: React.FC<OrderQRScannerModalProps> = ({
             if (ctx) {
               ctx.drawImage(video, 0, 0, targetW, targetH);
               isDecodingFrameRef.current = true;
-              decodeFromCanvas(canvas)
+              decodeFromCanvas(canvas, video)
                 .then(detectedCode => {
                   if (detectedCode && isSubscribed && isScanningRef.current && !isProcessingRef.current) {
                     handleCodeFoundRef.current(detectedCode);

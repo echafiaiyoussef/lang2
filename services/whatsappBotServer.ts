@@ -661,6 +661,15 @@ export async function sendWhatsAppMessageAndPdf(params: {
     return { success: false, error: "رقم هاتف العميل مطلوب" };
   }
 
+  if ((!botState.sock || !botState.currentStatus.isConnected) && botState.connectingPromise) {
+    try {
+      await Promise.race([
+        botState.connectingPromise,
+        new Promise((resolve) => setTimeout(resolve, 4000)),
+      ]);
+    } catch {}
+  }
+
   if (!botState.sock || !botState.currentStatus.isConnected) {
     if (hasExistingSession(botState.tenantId)) {
       try {
@@ -685,7 +694,7 @@ export async function sendWhatsAppMessageAndPdf(params: {
 
   try {
     const cleanPhone = normalizeDigits(toPhone);
-    const orderMatch = message.match(/(?:ORD-|\b#)(\w+)/i);
+    const orderMatch = message.match(/(?:ORD-|#)\s*([\w-]+)/i);
     const dedupKey = `${cleanPhone}_${orderMatch ? orderMatch[1] : message.slice(0, 35)}`;
     const now = Date.now();
     const lastSendTime = botState.recentSends.get(dedupKey);

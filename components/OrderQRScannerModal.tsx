@@ -33,6 +33,7 @@ import {
   matchOrderFromScannedCode,
   playScannerBeep
 } from '../services/hardwareBarcodeScanner';
+import { formatWhatsAppPhoneNumber } from '../services/whatsappBotClient';
 
 interface OrderQRScannerModalProps {
   isOpen: boolean;
@@ -412,18 +413,21 @@ export const OrderQRScannerModal: React.FC<OrderQRScannerModalProps> = ({
 
       const smartMessage = `مرحباً ${order.customer_name}، يسعدنا إبلاغك بأن طلبك رقم #${order.order_number} في ${laundryName || 'مغسلة عود ونظافة'} قد تم الانتهاء منه بالكامل وهو جاهز للاستلام الآن! 🧺✨\n\n📦 رقم الفاتورة: #${order.order_number}\n💰 المبلغ الإجمالي: ${order.total.toFixed(2)} ر.س\n📍 حالة السداد: ${order.is_paid ? 'مسددة بالكامل ✅' : 'المبلغ مستحق عند الاستلام ⏳'}\n\nنرجو التفضل بزيارتنا لاستلامه. نسعد دائماً بخدمتكم! 🌟`;
 
-      const cleanPhone = (order.customer_phone || '').replace(/\D/g, '');
-      const finalPhone = cleanPhone.startsWith('966') ? cleanPhone : `966${cleanPhone.replace(/^0/, '')}`;
-      const waUrl = cleanPhone ? `https://wa.me/${finalPhone}?text=${encodeURIComponent(smartMessage)}` : undefined;
+      const finalPhone = formatWhatsAppPhoneNumber(order.customer_phone);
+      const waUrl = finalPhone ? `https://wa.me/${finalPhone}?text=${encodeURIComponent(smartMessage)}` : undefined;
 
       let notifiedViaBot = false;
+      let botError = '';
       if (onSendWhatsAppNotification) {
         try {
           const res = await onSendWhatsAppNotification(updatedOrder);
           if (res && res.success) {
             notifiedViaBot = true;
+          } else if (res?.error) {
+            botError = res.error;
           }
-        } catch (botErr) {
+        } catch (botErr: any) {
+          botError = botErr?.message || '';
           console.warn("Automated notification callback error:", botErr);
         }
       }
@@ -438,7 +442,9 @@ export const OrderQRScannerModal: React.FC<OrderQRScannerModalProps> = ({
         setNotificationStatus({
           sent: false,
           channel: 'whatsapp_link',
-          message: 'تم تجهيز الطلب بنجاح. يمكنك فتح واتساب لإرسال إشعار الجاهزية للعميل:',
+          message: botError
+            ? `تم تجهيز الطلب بنجاح، لكن تعذر الإرسال التلقائي (${botError}). يمكنك الإرسال فوراً عبر واتساب:`
+            : 'تم تجهيز الطلب بنجاح. يمكنك فتح واتساب لإرسال إشعار الجاهزية للعميل:',
           waUrl
         });
       } else {
@@ -563,15 +569,39 @@ export const OrderQRScannerModal: React.FC<OrderQRScannerModalProps> = ({
 
     const onHardwareScanEvent = (e: any) => {
       if (e.detail?.order) {
+        const ord: Order = e.detail.order;
+        const botSent = Boolean(e.detail.success);
+        const botError = String(e.detail.error || '');
+        const smartMessage = `مرحباً ${ord.customer_name}، يسعدنا إبلاغك بأن طلبك رقم #${ord.order_number} في ${laundryName || 'مغسلة عود ونظافة'} قد تم الانتهاء منه بالكامل وهو جاهز للاستلام الآن! 🧺✨\n\n📦 رقم الفاتورة: #${ord.order_number}\n💰 المبلغ الإجمالي: ${ord.total.toFixed(2)} ر.س\n📍 حالة السداد: ${ord.is_paid ? 'مسددة بالكامل ✅' : 'المبلغ مستحق عند الاستلام ⏳'}\n\nنرجو التفضل بزيارتنا لاستلامه. نسعد دائماً بخدمتكم! 🌟`;
+        const finalPhone = formatWhatsAppPhoneNumber(ord.customer_phone);
+        const waUrl = finalPhone ? `https://wa.me/${finalPhone}?text=${encodeURIComponent(smartMessage)}` : undefined;
+
         isProcessingRef.current = false;
         isScanningRef.current = false;
         setCameraError(null);
-        setProcessedOrder(e.detail.order);
-        setNotificationStatus({
-          sent: true,
-          channel: 'silent_bot',
-          message: 'تم مسح الرمز وتجهيز الطلب وإرسال رسالة الواتساب تلقائياً! 📲'
-        });
+        setProcessedOrder(ord);
+        if (botSent) {
+          setNotificationStatus({
+            sent: true,
+            channel: 'silent_bot',
+            message: 'تم مسح الرمز وتجهيز الطلب وإرسال رسالة الواتساب مع الفاتورة تلقائياً! 📲'
+          });
+        } else if (waUrl) {
+          setNotificationStatus({
+            sent: false,
+            channel: 'whatsapp_link',
+            message: botError
+              ? `تم تجهيز الطلب بنجاح، لكن تعذر الإرسال التلقائي (${botError}). يمكنك الإرسال فوراً عبر واتساب:`
+              : 'تم تجهيز الطلب بنجاح. يمكنك فتح واتساب لإرسال إشعار الجاهزية للعميل:',
+            waUrl
+          });
+        } else {
+          setNotificationStatus({
+            sent: false,
+            channel: 'none',
+            message: 'تم تحديث حالة الطلب إلى جاهز للاستلام (لا يوجد رقم جوال مسجل لإرسال إشعار واتساب).'
+          });
+        }
         setIsScanning(false);
         setIsProcessing(false);
       } else if (e.detail?.code) {
@@ -743,9 +773,21 @@ export const OrderQRScannerModal: React.FC<OrderQRScannerModalProps> = ({
 
               {/* WhatsApp Notification Status */}
               {notificationStatus && (
-                <div className="p-3.5 sm:p-4 rounded-2xl border text-right flex flex-col gap-3 bg-emerald-50 border-emerald-200 text-emerald-900 animate-in fade-in duration-200">
+                <div
+                  className={`p-3.5 sm:p-4 rounded-2xl border text-right flex flex-col gap-3 animate-in fade-in duration-200 ${
+                    notificationStatus.sent
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : 'bg-amber-50 border-amber-200 text-amber-950'
+                  }`}
+                >
                   <div className="flex items-center gap-3">
-                    <div className="w-8 h-8 rounded-xl bg-emerald-100 text-emerald-600 flex items-center justify-center shrink-0">
+                    <div
+                      className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                        notificationStatus.sent
+                          ? 'bg-emerald-100 text-emerald-600'
+                          : 'bg-amber-100 text-amber-700'
+                      }`}
+                    >
                       <Send size={16} />
                     </div>
                     <p className="text-xs font-black leading-relaxed flex-1">

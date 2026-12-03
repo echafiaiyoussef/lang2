@@ -113,6 +113,7 @@ import {
   getWhatsAppBotStatus,
   sendWhatsAppBotMessage,
   disconnectWhatsAppBot,
+  formatWhatsAppPhoneNumber,
 } from './services/whatsappBotClient';
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
@@ -5947,8 +5948,7 @@ const App: React.FC = () => {
       const smartMsg = await generateSmartReminder(order, context);
       const fullMessage = `${smartMsg}\n\n📦 فاتورة: #${order.order_number}\n💰 الإجمالي: ${order.total.toFixed(2)} ريال\n📍 الحالة: ${statusArabic[order.status] || order.status}\n\n📄 مرفق نسخة الفاتورة الرسمية بصيغة PDF.\n${DISCLAIMER_TEXT}`;
       
-      const cleanPhone = order.customer_phone.replace(/\D/g, '');
-      const finalPhone = cleanPhone.startsWith('966') ? cleanPhone : `966${cleanPhone.replace(/^0/, '')}`;
+      const finalPhone = formatWhatsAppPhoneNumber(order.customer_phone);
       const waUrl = `https://wa.me/${finalPhone}?text=${encodeURIComponent(fullMessage)}`;
 
       let pdfBlob: Blob | null = null;
@@ -6061,6 +6061,10 @@ const App: React.FC = () => {
   // Automated Order Ready notification with smart message and invoice PDF
   const sendOrderReadyNotification = useCallback(async (scannedOrder: Order): Promise<{ success: boolean; error?: string }> => {
     try {
+      if (!scannedOrder.customer_phone || !scannedOrder.customer_phone.trim()) {
+        return { success: false, error: 'لا يوجد رقم جوال مسجل لهذا العميل' };
+      }
+
       const dedupKey = `${scannedOrder.id || scannedOrder.order_number}_READY`;
       const now = Date.now();
       const lastSent = recentSentNotificationsRef.current.get(dedupKey);
@@ -6068,7 +6072,6 @@ const App: React.FC = () => {
         console.log(`[Order Ready] Notification already sent for ${dedupKey} ${now - lastSent}ms ago, skipping duplicate.`);
         return { success: true };
       }
-      recentSentNotificationsRef.current.set(dedupKey, now);
 
       const laundryName = userProfile?.laundry_name || 'مغسلة عود ونظافة';
       let smartMsg = '';
@@ -6105,10 +6108,15 @@ const App: React.FC = () => {
           try {
             await sendTwilioWhatsApp(scannedOrder, fullMessage, twilioConfig);
             sendSuccess = true;
+            sendError = '';
           } catch (twErr: any) {
             sendError = twErr.message;
           }
         }
+      }
+
+      if (sendSuccess) {
+        recentSentNotificationsRef.current.set(dedupKey, Date.now());
       }
 
       return { success: sendSuccess, error: sendError };
@@ -6150,7 +6158,7 @@ const App: React.FC = () => {
 
       // Dispatch custom event for any open modals
       window.dispatchEvent(new CustomEvent('hardware-qr-scanned', {
-        detail: { order: updatedOrder, code: raw, success: notifRes.success }
+        detail: { order: updatedOrder, code: raw, success: notifRes.success, error: notifRes.error }
       }));
 
       if (notifRes.success) {

@@ -1,5 +1,7 @@
-import mysql, { type Pool, type RowDataPacket } from "mysql2/promise";
+import mysql, { type Pool, type PoolOptions, type RowDataPacket } from "mysql2/promise";
 import crypto from "crypto";
+import fs from "fs";
+import path from "path";
 
 export const ALLOWED_TABLES = [
   "orders",
@@ -123,6 +125,28 @@ export function isMySQLConfigured(): boolean {
   return Boolean(process.env.MYSQL_USER && process.env.MYSQL_DATABASE);
 }
 
+function mysql2SupportsAllowPublicKeyRetrieval(): boolean {
+  try {
+    const baseDirs = [process.cwd()];
+    if (typeof __dirname !== "undefined") {
+      baseDirs.push(path.resolve(__dirname, ".."));
+    }
+    for (const baseDir of baseDirs) {
+      const configPath = path.resolve(
+        baseDir,
+        "node_modules",
+        "mysql2",
+        "lib",
+        "connection_config.js"
+      );
+      if (fs.existsSync(configPath)) {
+        return fs.readFileSync(configPath, "utf8").includes("allowPublicKeyRetrieval");
+      }
+    }
+  } catch {}
+  return true;
+}
+
 export function getMySQLPool(): Pool {
   if (!isMySQLConfigured()) {
     throw new Error(
@@ -132,18 +156,30 @@ export function getMySQLPool(): Pool {
   if (!pool) {
     const sslFlag = String(process.env.MYSQL_SSL || "").trim().toLowerCase();
     const useSsl = sslFlag === "true" || sslFlag === "1";
-    pool = mysql.createPool({
+    const pubKeyFlag = String(process.env.MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL || "")
+      .trim()
+      .toLowerCase();
+    const allowPublicKeyRetrieval =
+      !useSsl &&
+      pubKeyFlag !== "false" &&
+      pubKeyFlag !== "0" &&
+      mysql2SupportsAllowPublicKeyRetrieval();
+
+    const poolOptions: PoolOptions & Record<string, any> = {
       host: process.env.MYSQL_HOST || "127.0.0.1",
       port: Number(process.env.MYSQL_PORT || 3306),
       user: process.env.MYSQL_USER,
       password: process.env.MYSQL_PASSWORD || "",
       database: process.env.MYSQL_DATABASE || "laundry_pos",
       ...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
+      ...(allowPublicKeyRetrieval ? { allowPublicKeyRetrieval: true } : {}),
       waitForConnections: true,
       connectionLimit: 10,
       charset: "utf8mb4",
       timezone: "Z",
-    });
+    };
+
+    pool = mysql.createPool(poolOptions);
   }
   return pool;
 }

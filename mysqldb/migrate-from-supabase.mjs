@@ -68,11 +68,26 @@ async function run() {
     throw new Error('MYSQL_DATABASE must contain only letters, numbers, and underscores.');
   }
 
+  const sslFlag = String(process.env.MYSQL_SSL || '').trim().toLowerCase();
+  const useSsl = sslFlag === 'true' || sslFlag === '1';
+  const pubKeyFlag = String(process.env.MYSQL_ALLOW_PUBLIC_KEY_RETRIEVAL || '').trim().toLowerCase();
+  const supportsPubKey = (() => {
+    try {
+      const cfgPath = path.resolve(__dirname, '..', 'node_modules', 'mysql2', 'lib', 'connection_config.js');
+      if (fs.existsSync(cfgPath)) return fs.readFileSync(cfgPath, 'utf8').includes('allowPublicKeyRetrieval');
+    } catch {}
+    return true;
+  })();
+
   const connection = await mysql.createConnection({
     host: MYSQL_HOST,
     port: MYSQL_PORT,
     user: MYSQL_USER,
     password: MYSQL_PASSWORD,
+    ...(useSsl ? { ssl: { rejectUnauthorized: false } } : {}),
+    ...(!useSsl && pubKeyFlag !== 'false' && pubKeyFlag !== '0' && supportsPubKey
+      ? { allowPublicKeyRetrieval: true }
+      : {}),
     multipleStatements: true,
     charset: 'utf8mb4',
   });

@@ -513,13 +513,13 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             <div className="cta">
               <a
                 className="btn m"
-                href="https://wa.me/966500000000"
+                href="https://wa.me/966545217932"
                 target="_blank"
                 rel="noopener noreferrer"
               >
                 تواصل عبر واتساب
               </a>
-              <a className="btn g" href="mailto:hello@example.com">
+              <a className="btn g" href="mailto:info@seven7tickets.com">
                 راسلنا بالبريد
               </a>
             </div>
@@ -553,13 +553,13 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             <div>
               <h4>تواصل معنا</h4>
               <a
-                href="https://wa.me/966500000000"
+                href="https://wa.me/966545217932"
                 target="_blank"
                 rel="noopener noreferrer"
               >
                 واتساب
               </a>
-              <a href="mailto:hello@example.com">البريد الإلكتروني</a>
+              <a href="mailto:info@seven7tickets.com">البريد الإلكتروني</a>
             </div>
           </div>
           <div className="cp">© 2026 غسيل كلاود. جميع الحقوق محفوظة.</div>

@@ -1,4 +1,5 @@
 import express from "express";
+import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import { createServer as createViteServer } from "vite";
@@ -65,9 +66,42 @@ async function startServer() {
   // Mount MySQL Auth & DB API routes
   app.use("/api", createMySQLApiRouter());
 
+  let cachedBuildVersion: string | null = null;
+  const getAppBuildVersion = (): string => {
+    if (cachedBuildVersion) return cachedBuildVersion;
+    const isProd =
+      process.env.NODE_ENV === "production" ||
+      (typeof __filename !== "undefined" && __filename.includes("dist")) ||
+      Boolean(process.argv[1] && process.argv[1].includes("dist"));
+    if (!isProd) {
+      cachedBuildVersion = "dev";
+      return cachedBuildVersion;
+    }
+    try {
+      const distIndexPath = path.join(process.cwd(), "dist", "index.html");
+      if (fs.existsSync(distIndexPath)) {
+        const htmlContent = fs.readFileSync(distIndexPath);
+        cachedBuildVersion = crypto.createHash("sha256").update(htmlContent).digest("hex").slice(0, 12);
+        return cachedBuildVersion;
+      }
+    } catch {
+      // Fallback below
+    }
+    cachedBuildVersion = String(Date.now());
+    return cachedBuildVersion;
+  };
+
   // API Route - Health Check
   app.get("/api/health", (req, res) => {
     res.json({ status: "ok" });
+  });
+
+  // API Route - Active Build Version (used by clients to auto-update without manual cache clear)
+  app.get("/api/version", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+    res.json({ version: getAppBuildVersion() });
   });
 
   // API Route - WhatsApp Bot Status (isolated per tenant)
@@ -305,8 +339,40 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), 'dist');
-    app.use(express.static(distPath));
+    const setNoCacheHeaders = (res: express.Response) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+      res.setHeader('Pragma', 'no-cache');
+      res.setHeader('Expires', '0');
+      res.setHeader('Surrogate-Control', 'no-store');
+    };
+
+    app.use(
+      express.static(distPath, {
+        etag: true,
+        lastModified: true,
+        setHeaders: (res, filePath) => {
+          const normalized = filePath.replace(/\\/g, '/');
+          const baseName = path.posix.basename(normalized);
+          if (
+            baseName === 'index.html' ||
+            baseName === 'sw.js' ||
+            baseName === 'registerSW.js' ||
+            baseName === 'manifest.webmanifest' ||
+            /^workbox-.*\.js$/i.test(baseName) ||
+            normalized.endsWith('.html')
+          ) {
+            setNoCacheHeaders(res);
+          } else if (normalized.includes('/assets/')) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=0, must-revalidate');
+          }
+        },
+      })
+    );
+
     app.get('*all', (req, res) => {
+      setNoCacheHeaders(res);
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

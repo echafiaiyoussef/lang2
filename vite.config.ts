@@ -16,7 +16,7 @@ export default defineConfig(({ mode }) => {
       plugins: [
         react(),
         VitePWA({
-          registerType: 'prompt',
+          registerType: 'autoUpdate',
           includeAssets: [
             'favicon.ico',
             'apple-touch-icon.png',
@@ -59,6 +59,9 @@ export default defineConfig(({ mode }) => {
             ],
           },
           workbox: {
+            cleanupOutdatedCaches: true,
+            skipWaiting: true,
+            clientsClaim: true,
             maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
             navigateFallbackDenylist: [/^\/api\//],
             globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2,jpg,jpeg,webp}'],

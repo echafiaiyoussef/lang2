@@ -613,6 +613,9 @@ const App: React.FC = () => {
   const [autoPrintThermalOnSave, setAutoPrintThermalOnSave] = useState<boolean>(() => {
     return localStorage.getItem('laundry_auto_print_thermal') !== 'false';
   });
+  const [defaultTaxEnabled, setDefaultTaxEnabled] = useState<boolean>(() => {
+    return localStorage.getItem('laundry_default_tax_enabled') === 'true';
+  });
   const [showQRScannerModal, setShowQRScannerModal] = useState<boolean>(false);
   const [printModalTab, setPrintModalTab] = useState<'receipt' | 'tags'>('receipt');
   const [isSearchExpanded, setIsSearchExpanded] = useState<boolean>(false);
@@ -878,7 +881,9 @@ const App: React.FC = () => {
   const [editOrderItems, setEditOrderItems] = useState<LaundryItem[]>([]);
   const [editCustomAdjustment, setEditCustomAdjustment] = useState<number>(0);
   const [editDiscountPercent, setEditDiscountPercent] = useState<number>(0);
-  const [editIsTaxEnabled, setEditIsTaxEnabled] = useState<boolean>(true);
+  const [editIsTaxEnabled, setEditIsTaxEnabled] = useState<boolean>(() => {
+    return localStorage.getItem('laundry_default_tax_enabled') === 'true';
+  });
   const [editedSubscription, setEditedSubscription] = useState<Subscription | null>(null);
   const [isEditingSub, setIsEditingSub] = useState<boolean>(false);
   const [subDeleteConfirmId, setSubDeleteConfirmId] = useState<string | null>(null);
@@ -1079,7 +1084,7 @@ const App: React.FC = () => {
       setEditOrderItems([]);
       setEditCustomAdjustment(0);
       setEditDiscountPercent(0);
-      setEditIsTaxEnabled(true);
+      setEditIsTaxEnabled(defaultTaxEnabled);
       setEditedSubscription(null);
       setIsEditingSub(false);
       setSubDeleteConfirmId(null);
@@ -1408,6 +1413,27 @@ const App: React.FC = () => {
       } catch (e) {}
     };
     syncAutoSend();
+
+    // Sync cloud default tax setting across devices (scoped per laundry_id)
+    const syncDefaultTax = async () => {
+      try {
+        const taxKey = userProfile?.laundry_id
+          ? `laundry_default_tax_enabled_${userProfile.laundry_id}`
+          : 'laundry_default_tax_enabled';
+        const { data } = await supabase
+          .from('settings')
+          .select('value')
+          .eq('key', taxKey)
+          .maybeSingle();
+        if (isMounted && data && data.value && typeof data.value.enabled === 'boolean') {
+          const enabledVal = data.value.enabled;
+          setDefaultTaxEnabled(enabledVal);
+          localStorage.setItem('laundry_default_tax_enabled', enabledVal ? 'true' : 'false');
+          setNewOrder(prev => prev.items.length === 0 ? { ...prev, is_tax_enabled: enabledVal } : prev);
+        }
+      } catch (e) {}
+    };
+    syncDefaultTax();
 
     return () => {
       isMounted = false;
@@ -4457,7 +4483,7 @@ const App: React.FC = () => {
     payment_method: 'Cash',
     custom_adjustment: 0,
     is_free: false,
-    is_tax_enabled: true,
+    is_tax_enabled: defaultTaxEnabled,
     discount_percent: 0
   });
 
@@ -5356,7 +5382,7 @@ const App: React.FC = () => {
           }
           return nextOrders;
         });
-        setNewOrder({ customer_name: '', customer_phone: '', order_type: 'Normal', items: [], is_paid: false, payment_method: 'Cash', custom_adjustment: 0, is_free: false, is_tax_enabled: true, discount_percent: 0 });
+        setNewOrder({ customer_name: '', customer_phone: '', order_type: 'Normal', items: [], is_paid: false, payment_method: 'Cash', custom_adjustment: 0, is_free: false, is_tax_enabled: defaultTaxEnabled, discount_percent: 0 });
         setUseSubscription(true);
         setSelectedOrderPackageId('');
         setActiveTab('orders');
@@ -8120,7 +8146,7 @@ const App: React.FC = () => {
                                  payment_method: 'Cash',
                                  custom_adjustment: 0,
                                  is_free: false,
-                                 is_tax_enabled: true,
+                                 is_tax_enabled: defaultTaxEnabled,
                                  discount_percent: 0
                                });
                                setActiveTab('new-order');
@@ -9894,6 +9920,81 @@ const App: React.FC = () => {
 
         {activeTab === 'settings' && (
           <div className="max-w-4xl mx-auto space-y-8 animate-in slide-in-from-bottom-4 duration-500">
+            {/* Default Tax (VAT 15%) Setting Card */}
+            <div className="bg-white rounded-[2.5rem] p-8 md:p-10 shadow-xl border border-slate-100 text-right overflow-hidden relative">
+              <div className="absolute top-0 right-0 left-0 h-2 bg-gradient-to-r from-indigo-600 via-violet-500 to-indigo-700"></div>
+
+              <div className="flex items-center justify-between flex-wrap gap-4 mb-6">
+                <div className="flex items-center gap-4">
+                  <div className="w-14 h-14 bg-indigo-50 text-indigo-600 rounded-2xl flex items-center justify-center shadow-inner shrink-0">
+                    <Receipt size={28} />
+                  </div>
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <h3 className="text-2xl font-black text-slate-900">إعدادات الضريبة الافتراضية</h3>
+                      <span className={`px-3 py-1 text-xs font-black rounded-full border ${
+                        defaultTaxEnabled
+                          ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                          : 'bg-slate-100 text-slate-600 border-slate-200'
+                      }`}>
+                        {defaultTaxEnabled ? 'مفعلة (15%)' : 'بدون ضريبة (افتراضياً)'}
+                      </span>
+                    </div>
+                    <p className="text-slate-400 font-bold text-xs mt-1">
+                      تحكم فيما إذا كانت جميع الطلبات الجديدة في الكاشير تُحسب بضريبة القيمة المضافة (15%) أو بدون ضريبة تلقائياً
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-5 bg-slate-50/80 rounded-2xl border border-slate-100 flex items-center justify-between gap-4">
+                <div>
+                  <span className="text-xs font-black text-slate-400 block uppercase">حالة الضريبة التلقائية للطلبات</span>
+                  <span className="text-sm font-black text-slate-800 mt-1 block">
+                    {defaultTaxEnabled
+                      ? 'الضريبة (15%) مفعلة تلقائياً على الطلبات الجديدة ✅'
+                      : 'الطلبات الجديدة تبدأ بدون ضريبة (0%) تلقائياً'}
+                  </span>
+                  <p className="text-[11px] font-bold text-slate-500 mt-1">
+                    يمكنك دائماً تغيير خيار الضريبة يدوياً لطلب محدد أثناء الإنشاء من شاشة الكاشير.
+                  </p>
+                </div>
+                <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                  <input
+                    type="checkbox"
+                    checked={defaultTaxEnabled}
+                    onChange={(e) => {
+                      const val = e.target.checked;
+                      setDefaultTaxEnabled(val);
+                      localStorage.setItem('laundry_default_tax_enabled', val ? 'true' : 'false');
+                      setNewOrder(prev => ({ ...prev, is_tax_enabled: val }));
+                      setToastNotification({
+                        type: 'success',
+                        message: val
+                          ? 'تم تفعيل الضريبة (15%) تلقائياً لجميع الطلبات الجديدة ✅'
+                          : 'تم ضبط الطلبات الجديدة لتكون بدون ضريبة تلقائياً ✅'
+                      });
+                      (async () => {
+                        try {
+                          const taxKey = userProfile?.laundry_id
+                            ? `laundry_default_tax_enabled_${userProfile.laundry_id}`
+                            : 'laundry_default_tax_enabled';
+                          await supabase.from('settings').upsert({
+                            key: taxKey,
+                            value: { enabled: val },
+                            laundry_id: userProfile?.laundry_id || null,
+                            updated_at: new Date().toISOString()
+                          }, { onConflict: 'key' });
+                        } catch (err) {}
+                      })();
+                    }}
+                    className="sr-only peer"
+                  />
+                  <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full rtl:peer-checked:after:-translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:start-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-indigo-600"></div>
+                </label>
+              </div>
+            </div>
+
             {/* Background WhatsApp Card */}
             <div className="bg-white rounded-[2.5rem] p-8 md:p-10 shadow-xl border border-slate-100 text-right overflow-hidden relative">
               <div className="absolute top-0 right-0 left-0 h-2 bg-gradient-to-r from-emerald-500 via-teal-500 to-emerald-600"></div>

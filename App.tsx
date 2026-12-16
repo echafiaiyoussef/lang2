@@ -5925,6 +5925,7 @@ const App: React.FC = () => {
   };
 
   const sendSilentWhatsAppBotOrderNotification = (order: Order, context: MessageContext) => {
+    if (!isBrowserOnline()) return;
     const dedupKey = `${order.id || order.order_number}_${context}`;
     const now = Date.now();
     const lastSent = recentSentNotificationsRef.current.get(dedupKey);
@@ -5932,7 +5933,6 @@ const App: React.FC = () => {
       console.log(`[WhatsApp Notification] Skipping duplicate silent notification for ${dedupKey} (sent ${now - lastSent}ms ago)`);
       return;
     }
-    recentSentNotificationsRef.current.set(dedupKey, now);
 
     // Run asynchronously in a detached timer so it never lags or freezes the UI during save
     setTimeout(async () => {
@@ -5943,7 +5943,10 @@ const App: React.FC = () => {
         const laundryName = userProfile?.laundry_name || 'مغسلة عود ونظافة';
         let pdfBase64: string | undefined = undefined;
         try {
-          pdfBase64 = await generateInvoicePdfBase64(order, laundryName);
+          pdfBase64 = await Promise.race([
+            generateInvoicePdfBase64(order, laundryName),
+            new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 10000)),
+          ]);
         } catch (pdfErr) {
           console.warn("Silent bot PDF generation error:", pdfErr);
         }
@@ -5955,11 +5958,25 @@ const App: React.FC = () => {
           pdfFileName: `فاتورة-${order.order_number}.pdf`
         });
 
-        if (!res.success) {
+        if (res.success) {
+          recentSentNotificationsRef.current.set(dedupKey, Date.now());
+          setToastNotification({
+            type: 'success',
+            message: `تم إرسال إشعار الطلب (#${order.order_number}) للعميل عبر الواتساب 🟢`
+          });
+        } else {
           console.warn("WhatsApp bot silent send result:", res.error);
+          setToastNotification({
+            type: 'error',
+            message: res.error || 'تعذر إرسال رسالة الواتساب للعميل — تأكد من ربط الواتساب في الإعدادات'
+          });
         }
       } catch (e: any) {
         console.error("sendSilentWhatsAppBotOrderNotification error:", e);
+        setToastNotification({
+          type: 'error',
+          message: e?.message || 'حدث خطأ أثناء إرسال رسالة الواتساب للعميل'
+        });
       }
     }, 1000);
   };

@@ -16,8 +16,12 @@ import { createMySQLApiRouter, resolveSessionUser } from "./services/mysqlApiRou
 
 function loadLocalEnv() {
   try {
-    const envPath = path.join(process.cwd(), ".env");
-    if (!fs.existsSync(envPath)) return;
+    const candidatePaths = [path.join(process.cwd(), ".env")];
+    if (typeof __dirname !== "undefined") {
+      candidatePaths.push(path.resolve(__dirname, "..", ".env"));
+    }
+    const envPath = candidatePaths.find((p) => fs.existsSync(p));
+    if (!envPath) return;
     const raw = fs.readFileSync(envPath, "utf8");
     for (const line of raw.split(/\r?\n/)) {
       const trimmed = line.trim();

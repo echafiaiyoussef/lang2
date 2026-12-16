@@ -190,6 +190,7 @@ function cleanUnauthenticatedSession(state: TenantBotState) {
 }
 
 function isEssentialCloudBackupFile(fileName: string): boolean {
+  if (!fileName.endsWith(".json")) return false;
   return fileName === "creds.json" || fileName.startsWith("app-state-sync-key-");
 }
 
@@ -826,7 +827,8 @@ export async function sendWhatsAppMessageAndPdf(params: {
 
     return { success: true, messageId: sentMsg?.key?.id || undefined };
   } catch (err: any) {
-    console.error(`[WhatsApp Bot][${botState.tenantId}] Send message error:`, err);
+    const errCode = err?.output?.statusCode ?? err?.data ?? "";
+    console.error(`[WhatsApp Bot][${botState.tenantId}] Send message error (code=${errCode}):`, err);
     return {
       success: false,
       error: err?.message || "حدث خطأ أثناء إرسال رسالة الواتساب للعميل.",

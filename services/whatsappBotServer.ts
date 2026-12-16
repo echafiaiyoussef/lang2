@@ -43,10 +43,14 @@ interface TenantBotState {
   saveCloudTimer: NodeJS.Timeout | null;
   pendingCredsSave: Promise<void>;
   lastCloudRestoreAttempt: number;
+  lastCloudBackupHash: string | null;
+  lastCloudBackupAt: number;
   recentSends: Map<string, number>;
 }
 
 const CLOUD_RESTORE_COOLDOWN_MS = 5 * 60 * 1000;
+const CLOUD_BACKUP_DEBOUNCE_MS = 15 * 60 * 1000;
+const MAX_BACKUP_FILE_BYTES = 256 * 1024;
 const SESSIONS_ROOT_DIR = path.resolve(process.cwd(), "whatsapp_sessions");
 const tenantBots = new Map<string, TenantBotState>();
 
@@ -104,6 +108,8 @@ function getTenantState(tenantId?: string | null): TenantBotState {
       saveCloudTimer: null,
       pendingCredsSave: Promise.resolve(),
       lastCloudRestoreAttempt: 0,
+      lastCloudBackupHash: null,
+      lastCloudBackupAt: 0,
       recentSends: new Map<string, number>(),
     };
     tenantBots.set(safeId, state);
@@ -183,7 +189,45 @@ function cleanUnauthenticatedSession(state: TenantBotState) {
   }
 }
 
-export async function saveSessionToCloud(tenantId?: string | null): Promise<boolean> {
+function isEssentialCloudBackupFile(fileName: string): boolean {
+  return fileName === "creds.json" || fileName.startsWith("app-state-sync-key-");
+}
+
+function pruneOldSessionFiles(sessionDir: string): void {
+  try {
+    if (!fs.existsSync(sessionDir)) return;
+    const now = Date.now();
+    const THREE_DAYS_MS = 3 * 24 * 60 * 60 * 1000;
+    const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+    const entries = fs.readdirSync(sessionDir);
+
+    for (const fileName of entries) {
+      if (isEssentialCloudBackupFile(fileName)) continue;
+      const isBroadcastStatus = fileName.startsWith("sender-key-status@broadcast--");
+      const isTcToken = fileName.startsWith("tctoken-");
+      if (!isBroadcastStatus && !isTcToken) continue;
+
+      const fullPath = path.join(sessionDir, fileName);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (!stat.isFile()) continue;
+        const ageMs = now - stat.mtimeMs;
+        if ((isBroadcastStatus && ageMs > THREE_DAYS_MS) || (isTcToken && ageMs > THIRTY_DAYS_MS)) {
+          fs.unlinkSync(fullPath);
+        }
+      } catch {
+        // Ignore individual file errors during background cleanup
+      }
+    }
+  } catch {
+    // Ignore session cleanup errors
+  }
+}
+
+export async function saveSessionToCloud(
+  tenantId?: string | null,
+  force = false
+): Promise<boolean> {
   const state = getTenantState(tenantId);
   try {
     if (!hasExistingSession(state.tenantId)) {
@@ -191,17 +235,18 @@ export async function saveSessionToCloud(tenantId?: string | null): Promise<bool
     }
 
     ensureSessionDir(state.sessionDir);
-    const fileNames = fs.readdirSync(state.sessionDir);
+    const fileNames = fs.readdirSync(state.sessionDir).sort();
     if (!fileNames.includes("creds.json")) {
       return false;
     }
 
     const files: Record<string, string> = {};
     for (const f of fileNames) {
+      if (!isEssentialCloudBackupFile(f)) continue;
       const fullPath = path.join(state.sessionDir, f);
       try {
         const stat = fs.statSync(fullPath);
-        if (stat.isFile()) {
+        if (stat.isFile() && stat.size <= MAX_BACKUP_FILE_BYTES) {
           files[f] = fs.readFileSync(fullPath).toString("base64");
         }
       } catch (readErr) {
@@ -211,6 +256,26 @@ export async function saveSessionToCloud(tenantId?: string | null): Promise<bool
 
     if (!files["creds.json"] || !isMySQLConfigured()) {
       return false;
+    }
+
+    const payloadHash = crypto
+      .createHash("sha256")
+      .update(
+        JSON.stringify({
+          files,
+          userPhone: state.currentStatus.userPhone,
+          userName: state.currentStatus.userName,
+          isConnected: state.currentStatus.isConnected,
+        })
+      )
+      .digest("hex");
+
+    if (state.lastCloudBackupHash === payloadHash) {
+      return true;
+    }
+
+    if (!force && state.lastCloudBackupAt > 0 && Date.now() - state.lastCloudBackupAt < CLOUD_BACKUP_DEBOUNCE_MS) {
+      return true;
     }
 
     await upsertSettingValue(
@@ -233,8 +298,11 @@ export async function saveSessionToCloud(tenantId?: string | null): Promise<bool
       state.tenantId
     );
 
+    state.lastCloudBackupHash = payloadHash;
+    state.lastCloudBackupAt = Date.now();
+
     console.log(
-      `[WhatsApp Bot][${state.tenantId}] Session backed up to MySQL (${Object.keys(files).length} files).`
+      `[WhatsApp Bot][${state.tenantId}] Lightweight session backed up to MySQL (${Object.keys(files).length} essential files).`
     );
     return true;
   } catch (err: any) {
@@ -246,10 +314,10 @@ export async function saveSessionToCloud(tenantId?: string | null): Promise<bool
 function debouncedSaveSessionToCloud(state: TenantBotState) {
   if (state.saveCloudTimer) clearTimeout(state.saveCloudTimer);
   state.saveCloudTimer = setTimeout(() => {
-    saveSessionToCloud(state.tenantId).catch((e) =>
+    saveSessionToCloud(state.tenantId, false).catch((e) =>
       console.error(`[WhatsApp Bot][${state.tenantId}] MySQL save failed:`, e)
     );
-  }, 60000);
+  }, CLOUD_BACKUP_DEBOUNCE_MS);
 }
 
 export async function restoreSessionFromCloud(tenantId?: string | null): Promise<boolean> {
@@ -513,7 +581,7 @@ export async function connectWhatsAppBot(
             `[WhatsApp Bot][${botState.tenantId}] Connected successfully as ${botState.currentStatus.userPhone}`
           );
 
-          saveSessionToCloud(botState.tenantId).catch((err) => {
+          saveSessionToCloud(botState.tenantId, true).catch((err) => {
             console.error(`[WhatsApp Bot][${botState.tenantId}] Initial MySQL session save failed:`, err);
           });
 
@@ -815,6 +883,10 @@ export async function initWhatsAppBot() {
           hasLocal = await restoreSessionFromCloud(tenantId);
         }
         if (hasLocal) {
+          const state = getTenantState(tenantId);
+          pruneOldSessionFiles(state.sessionDir);
+          // Shrink any legacy oversized cloud backup rows down to essential files only
+          saveSessionToCloud(tenantId, true).catch(() => {});
           connectWhatsAppBot(tenantId).catch((err) =>
             console.error(`[WhatsApp Bot][${tenantId}] Auto-connect failed:`, err)
           );
@@ -823,6 +895,12 @@ export async function initWhatsAppBot() {
         console.error(`[WhatsApp Bot][${tenantId}] Startup restore failed:`, err);
       }
     }
+
+    setInterval(() => {
+      for (const botState of tenantBots.values()) {
+        pruneOldSessionFiles(botState.sessionDir);
+      }
+    }, 24 * 60 * 60 * 1000);
   } catch (e) {
     console.error("[WhatsApp Bot] Initialization error:", e);
   }

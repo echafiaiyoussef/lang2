@@ -79,6 +79,7 @@ export interface SubscriptionPackage {
   name: string;
   total_items: number;
   price: number;
+  free_price?: number;
   duration_days: number;
   discount_percent?: number;
 }

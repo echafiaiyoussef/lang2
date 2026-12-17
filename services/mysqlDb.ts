@@ -195,6 +195,8 @@ export async function ensureMySQLSchema(): Promise<void> {
     "ALTER TABLE `profiles` ADD COLUMN `last_login_at` DATETIME(3) NULL",
     "ALTER TABLE `orders` ADD INDEX `idx_orders_laundry_created` (`laundry_id`, `created_at`)",
     "ALTER TABLE `subscriptions` ADD INDEX `idx_subs_laundry_created` (`laundry_id`, `created_at`)",
+    "ALTER TABLE `subscriptions` MODIFY COLUMN `items_remaining` DOUBLE NOT NULL DEFAULT 0",
+    "ALTER TABLE `subscriptions` MODIFY COLUMN `total_items` DOUBLE NOT NULL DEFAULT 0",
     "ALTER TABLE `categories` ADD INDEX `idx_categories_laundry_created` (`laundry_id`, `created_at`)",
     `CREATE TABLE IF NOT EXISTS \`laundries\` (
       \`id\` VARCHAR(64) NOT NULL PRIMARY KEY,

@@ -505,6 +505,60 @@ const App: React.FC = () => {
       .replace(/^laund-[a-z0-9]+\|/, '')
       .replace(/^laund-[a-z0-9]+-/, '');
   };
+
+  const roundCurrency = (val: number): number => Math.round((Number(val) || 0) * 100) / 100;
+
+  const parsePackageRecord = (pkg: any): SubscriptionPackage => {
+    let rawName = cleanTenantString(pkg?.name);
+    let discount_percent = Number(pkg?.discount_percent) || 0;
+    let free_price = Number(pkg?.free_price) || 0;
+
+    if (rawName) {
+      const fpMatch = rawName.match(/\s+__fp:(\d+(?:\.\d+)?)/);
+      if (fpMatch) {
+        free_price = parseFloat(fpMatch[1]) || 0;
+        rawName = rawName.replace(/\s+__fp:\d+(?:\.\d+)?/g, '');
+      }
+      const dpMatch = rawName.match(/\s+__dp:(\d+(?:\.\d+)?)/);
+      if (dpMatch) {
+        discount_percent = parseFloat(dpMatch[1]) || 0;
+        rawName = rawName.replace(/\s+__dp:\d+(?:\.\d+)?/g, '');
+      }
+    }
+
+    return {
+      ...pkg,
+      name: rawName.trim(),
+      total_items: Number(pkg?.total_items) || 0,
+      price: roundCurrency(Number(pkg?.price) || 0),
+      free_price: roundCurrency(free_price),
+      duration_days: Number(pkg?.duration_days) || 0,
+      discount_percent
+    };
+  };
+
+  const buildEncodedPackageName = (name: string, discountPercent: number, freePrice: number): string => {
+    let out = `${name.trim()} __dp:${discountPercent || 0}`;
+    if (freePrice > 0) {
+      out += ` __fp:${roundCurrency(freePrice)}`;
+    }
+    return out;
+  };
+
+  const isMonetaryPackage = (pkg?: SubscriptionPackage | null): boolean => {
+    if (!pkg) return false;
+    return Number(pkg.total_items || 0) <= 0 && (Number(pkg.price || 0) + Number(pkg.free_price || 0)) > 0;
+  };
+
+  const getPackageTotalCredit = (pkg?: SubscriptionPackage | null): number => {
+    if (!pkg) return 0;
+    return roundCurrency(Number(pkg.price || 0) + Number(pkg.free_price || 0));
+  };
+
+  const formatSubValue = (val: number | undefined | null): string => {
+    const num = roundCurrency(Number(val) || 0);
+    return Number.isInteger(num) ? String(num) : num.toFixed(2);
+  };
   const [activeTab, setActiveTab] = useState<'dashboard' | 'landing' | 'new-order' | 'orders' | 'inventory' | 'finance' | 'users' | 'settings' | 'offers' | 'subscriptions' | 'super-admin'>('dashboard');
   const [showAuthScreen, setShowAuthScreen] = useState<boolean>(false);
   const [orders, setOrders] = useState<Order[]>(() => {
@@ -550,7 +604,7 @@ const App: React.FC = () => {
       const local = (laundryId ? localStorage.getItem(`laundry_subscription_packages_${laundryId}`) : null) || localStorage.getItem('laundry_subscription_packages');
       if (local) {
         const parsed = JSON.parse(local);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        if (Array.isArray(parsed) && parsed.length > 0) return parsed.map(parsePackageRecord);
       }
     } catch (e) {}
     return [
@@ -972,7 +1026,8 @@ const App: React.FC = () => {
       itemsRemaining: number,
       totalItems: number,
       subscriptionExpiry: string | null,
-      subscriptionIsActive: boolean
+      subscriptionIsActive: boolean,
+      subscriptionIsMonetary: boolean
     }> = {};
 
     // Pre-populate if a specific client is selected to ensure they show up even with 0 orders in the filtered range
@@ -999,7 +1054,8 @@ const App: React.FC = () => {
           itemsRemaining: 0,
           totalItems: 0,
           subscriptionExpiry: null,
-          subscriptionIsActive: false
+          subscriptionIsActive: false,
+          subscriptionIsMonetary: false
         };
       }
     }
@@ -1019,7 +1075,8 @@ const App: React.FC = () => {
           itemsRemaining: 0,
           totalItems: 0,
           subscriptionExpiry: null,
-          subscriptionIsActive: false
+          subscriptionIsActive: false,
+          subscriptionIsMonetary: false
         };
       }
       
@@ -1038,7 +1095,9 @@ const App: React.FC = () => {
     // Enrich clients with subscription details
     Object.keys(clientMap).forEach(phone => {
       if (phone === 'unspecified') return;
-      const clientSub = subscriptions.find(s => s.customer_phone === phone);
+      const normPhone = normalizePhone(phone);
+      const matchingSubs = subscriptions.filter(s => normalizePhone(s.customer_phone) === normPhone || s.customer_phone === phone);
+      const clientSub = matchingSubs.find(s => s.is_active && Number(s.items_remaining || 0) > 0) || matchingSubs[0];
       if (clientSub) {
         const subPackage = subscriptionPackages.find(p => p.id === clientSub.package_id);
         const client = clientMap[phone];
@@ -1047,8 +1106,9 @@ const App: React.FC = () => {
         client.itemsRemaining = clientSub.items_remaining;
         client.totalItems = clientSub.total_items;
         client.subscriptionExpiry = clientSub.expiry_date;
+        client.subscriptionIsMonetary = isMonetaryPackage(subPackage);
         const expD = clientSub.expiry_date ? new Date(clientSub.expiry_date) : null;
-        client.subscriptionIsActive = clientSub.is_active && expD !== null && !isNaN(expD.getTime()) && (expD >= new Date());
+        client.subscriptionIsActive = clientSub.is_active && Number(clientSub.items_remaining || 0) > 0 && expD !== null && !isNaN(expD.getTime()) && (expD >= new Date());
       }
     });
     
@@ -1244,14 +1304,22 @@ const App: React.FC = () => {
   const [customStockLoading, setCustomStockLoading] = useState<boolean>(false);
   const [showPackageModal, setShowPackageModal] = useState(false);
   const [showAssignSubModal, setShowAssignSubModal] = useState<{ name: string, phone: string } | null>(null);
+  const [showFinishedSubAlert, setShowFinishedSubAlert] = useState<{
+    customerName: string;
+    customerPhone: string;
+    packageName: string;
+    isZeroBalance: boolean;
+  } | null>(null);
   const [packageForm, setPackageForm] = useState<{
     name: string;
     total_items: number | string;
     price: number | string;
+    free_price: number | string;
+    packageMode: 'items' | 'balance';
     duration_days: number | string;
     discount_percent: number | string;
     isUnlimitedDays?: boolean;
-  }>({ name: '', total_items: '', price: '', duration_days: 30, discount_percent: '', isUnlimitedDays: false });
+  }>({ name: '', total_items: '', price: '', free_price: '', packageMode: 'items', duration_days: 30, discount_percent: '', isUnlimitedDays: false });
   const [editingPackageId, setEditingPackageId] = useState<string | null>(null);
   
   const [platformWhatsApp, setPlatformWhatsApp] = useState<string>('966500000000');
@@ -2966,7 +3034,7 @@ const App: React.FC = () => {
         const localSubs = localStorage.getItem(`laundry_subscriptions_${laundryId}`) || localStorage.getItem('laundry_subscriptions');
         if (localSubs) setSubscriptions(JSON.parse(localSubs));
         const localPkgs = localStorage.getItem(`laundry_subscription_packages_${laundryId}`) || localStorage.getItem('laundry_subscription_packages');
-        if (localPkgs) setSubscriptionPackages(JSON.parse(localPkgs));
+        if (localPkgs) setSubscriptionPackages(JSON.parse(localPkgs).map(parsePackageRecord));
         const localCats = localStorage.getItem(`laundry_categories_${laundryId}`) || localStorage.getItem('laundry_categories');
         if (localCats) setCategories(JSON.parse(localCats));
         const localProfiles = localStorage.getItem(`laundry_profiles_${laundryId}`) || localStorage.getItem('laundry_profiles_all') || localStorage.getItem('laundry_profiles');
@@ -3107,11 +3175,16 @@ const App: React.FC = () => {
             (s.customer_phone && s.customer_phone.startsWith(`${laundryId}|`))
           );
         }
-        processedSubs = processedSubs.map((s: any) => ({
-          ...s,
-          customer_name: cleanTenantString(s.customer_name),
-          customer_phone: cleanTenantString(s.customer_phone)
-        }));
+        processedSubs = processedSubs.map((s: any) => {
+          const remaining = roundCurrency(Number(s.items_remaining) || 0);
+          return {
+            ...s,
+            items_remaining: remaining,
+            is_active: Boolean(s.is_active) && remaining > 0,
+            customer_name: cleanTenantString(s.customer_name),
+            customer_phone: cleanTenantString(s.customer_phone)
+          };
+        });
       }
       setSubscriptions(processedSubs);
       try {
@@ -3128,26 +3201,10 @@ const App: React.FC = () => {
       if (pkgsError) throw pkgsError;
 
       let processedPkgs = pkgsData || [];
-      if (laundryId) {
-        if (!isMulti) {
-          processedPkgs = processedPkgs.filter((pkg: any) => pkg.name && pkg.name.startsWith(`${laundryId}|`));
-        }
-        processedPkgs = processedPkgs.map((pkg: any) => {
-          let name = cleanTenantString(pkg.name);
-          let discount_percent = 0;
-          let cleanName = name;
-          if (name && name.includes(' __dp:')) {
-            const parts = name.split(' __dp:');
-            cleanName = parts[0];
-            discount_percent = parseInt(parts[1], 10) || 0;
-          }
-          return {
-            ...pkg,
-            name: cleanName,
-            discount_percent
-          };
-        });
+      if (laundryId && !isMulti) {
+        processedPkgs = processedPkgs.filter((pkg: any) => pkg.name && pkg.name.startsWith(`${laundryId}|`));
       }
+      processedPkgs = processedPkgs.map(parsePackageRecord);
       setSubscriptionPackages(processedPkgs);
       try {
         localStorage.setItem(`laundry_subscription_packages_${laundryId}`, JSON.stringify(processedPkgs));
@@ -3333,7 +3390,7 @@ const App: React.FC = () => {
           const localSubs = localStorage.getItem(`laundry_subscriptions_${laundryId}`) || localStorage.getItem('laundry_subscriptions');
           if (localSubs) setSubscriptions(JSON.parse(localSubs));
           const localPkgs = localStorage.getItem(`laundry_subscription_packages_${laundryId}`) || localStorage.getItem('laundry_subscription_packages');
-          if (localPkgs) setSubscriptionPackages(JSON.parse(localPkgs));
+          if (localPkgs) setSubscriptionPackages(JSON.parse(localPkgs).map(parsePackageRecord));
           const localCats = localStorage.getItem(`laundry_categories_${laundryId}`) || localStorage.getItem('laundry_categories');
           if (localCats) {
             setCategories(JSON.parse(localCats));
@@ -3540,17 +3597,31 @@ const App: React.FC = () => {
     if (!norm) return undefined;
     return subscriptions.find(s => {
       if (normalizePhone(s.customer_phone) !== norm || !s.is_active || !s.expiry_date) return false;
+      if (Number(s.items_remaining || 0) <= 0) return false;
       const d = new Date(s.expiry_date);
       return !isNaN(d.getTime()) && d > new Date();
     });
   };
 
+  const getFinishedCustomerSubscription = (phone: string) => {
+    const norm = normalizePhone(phone);
+    if (!norm) return undefined;
+    if (getCustomerSubscription(phone)) return undefined;
+    return subscriptions.find(s => normalizePhone(s.customer_phone) === norm);
+  };
+
   const handleCreatePackage = async () => {
     const nameTrimmed = packageForm.name ? packageForm.name.trim() : '';
-    const parsedTotalItems = parseInt(packageForm.total_items as any) || 0;
+    const isBalanceMode = packageForm.packageMode === 'balance';
+    const parsedTotalItems = isBalanceMode ? 0 : (parseInt(packageForm.total_items as any) || 0);
     const parsedPrice = packageForm.price === '' || packageForm.price === null || packageForm.price === undefined
       ? 0
       : parseFloat(packageForm.price as any);
+    const parsedFreePrice = isBalanceMode
+      ? (packageForm.free_price === '' || packageForm.free_price === null || packageForm.free_price === undefined
+        ? 0
+        : parseFloat(packageForm.free_price as any))
+      : 0;
     const isUnlimited = !!packageForm.isUnlimitedDays || packageForm.duration_days === 0 || packageForm.duration_days === '0';
     const parsedDuration = isUnlimited
       ? 0
@@ -3558,25 +3629,32 @@ const App: React.FC = () => {
     const parsedDiscount = packageForm.discount_percent === '' ? 0 : (parseFloat(packageForm.discount_percent as any) || 0);
 
     if (!nameTrimmed) return alert('يرجى إدخال اسم الباقة');
-    if (parsedTotalItems <= 0) return alert('يرجى إدخال عدد قطع صحيح (أكبر من 0)');
     if (isNaN(parsedPrice) || parsedPrice < 0) return alert('يرجى إدخال سعر صحيح (0 أو أكثر)');
+    if (isNaN(parsedFreePrice) || parsedFreePrice < 0) return alert('يرجى إدخال الرصيد المجاني بشكل صحيح (0 أو أكثر)');
+    if (isBalanceMode) {
+      if ((parsedPrice + parsedFreePrice) <= 0) return alert('يرجى إدخال السعر أو الرصيد المجاني للباقة (أكبر من 0)');
+    } else if (parsedTotalItems <= 0) {
+      return alert('يرجى إدخال عدد قطع صحيح (أكبر من 0)');
+    }
 
     const finalPkg: SubscriptionPackage = {
       id: editingPackageId || generateUUID(),
       name: nameTrimmed,
       total_items: parsedTotalItems,
-      price: parsedPrice,
+      price: roundCurrency(parsedPrice),
+      free_price: roundCurrency(parsedFreePrice),
       duration_days: isUnlimited ? 0 : Math.max(0, parsedDuration),
       discount_percent: Math.min(100, Math.max(0, parsedDiscount))
     };
 
     const laundryId = ensureUUID(userProfile?.laundry_id || 'laund-unknown');
+    const encodedName = buildEncodedPackageName(finalPkg.name, finalPkg.discount_percent || 0, finalPkg.free_price || 0);
 
     if (editingPackageId) {
       // Editing existing package
       const dbPkg: any = {
         id: editingPackageId,
-        name: isDbMultiTenant ? `${finalPkg.name} __dp:${finalPkg.discount_percent}` : `${laundryId}|${finalPkg.name} __dp:${finalPkg.discount_percent}`,
+        name: isDbMultiTenant ? encodedName : `${laundryId}|${encodedName}`,
         total_items: finalPkg.total_items,
         price: finalPkg.price,
         duration_days: finalPkg.duration_days
@@ -3592,7 +3670,7 @@ const App: React.FC = () => {
         localStorage.setItem('laundry_subscription_packages', JSON.stringify(nextPkgs));
       } catch (e) {}
 
-      setPackageForm({ name: '', total_items: '', price: '', duration_days: 30, discount_percent: '', isUnlimitedDays: false });
+      setPackageForm({ name: '', total_items: '', price: '', free_price: '', packageMode: 'items', duration_days: 30, discount_percent: '', isUnlimitedDays: false });
       setEditingPackageId(null);
       setShowPackageModal(false);
 
@@ -3613,7 +3691,7 @@ const App: React.FC = () => {
       // Creating a new package
       const dbPkg: any = {
         id: finalPkg.id,
-        name: isDbMultiTenant ? `${finalPkg.name} __dp:${finalPkg.discount_percent}` : `${laundryId}|${finalPkg.name} __dp:${finalPkg.discount_percent}`,
+        name: isDbMultiTenant ? encodedName : `${laundryId}|${encodedName}`,
         total_items: finalPkg.total_items,
         price: finalPkg.price,
         duration_days: finalPkg.duration_days
@@ -3629,7 +3707,7 @@ const App: React.FC = () => {
         localStorage.setItem('laundry_subscription_packages', JSON.stringify(nextPkgs));
       } catch (e) {}
 
-      setPackageForm({ name: '', total_items: '', price: '', duration_days: 30, discount_percent: '', isUnlimitedDays: false });
+      setPackageForm({ name: '', total_items: '', price: '', free_price: '', packageMode: 'items', duration_days: 30, discount_percent: '', isUnlimitedDays: false });
       setShowPackageModal(false);
 
       if (isBrowserOnline()) {
@@ -3651,10 +3729,13 @@ const App: React.FC = () => {
   const handleStartEditPackage = (pkg: SubscriptionPackage) => {
     setEditingPackageId(pkg.id);
     const isUnlimited = pkg.duration_days === 0 || pkg.duration_days >= 36500;
+    const isMoney = isMonetaryPackage(pkg);
     setPackageForm({
       name: pkg.name,
-      total_items: pkg.total_items ?? '',
+      total_items: isMoney ? '' : (pkg.total_items ?? ''),
       price: pkg.price === 0 ? 0 : (pkg.price ?? ''),
+      free_price: pkg.free_price && pkg.free_price > 0 ? pkg.free_price : '',
+      packageMode: isMoney ? 'balance' : 'items',
       duration_days: isUnlimited ? 0 : (pkg.duration_days ?? 30),
       discount_percent: pkg.discount_percent === 0 ? '' : (pkg.discount_percent ?? ''),
       isUnlimitedDays: isUnlimited
@@ -4309,14 +4390,16 @@ const App: React.FC = () => {
     const laundryId = ensureUUID(userProfile?.laundry_id || 'laund-unknown');
     const expiryIso = safeAddDaysISO(pkg.duration_days);
 
+    const initialBalance = isMonetaryPackage(pkg) ? getPackageTotalCredit(pkg) : pkg.total_items;
+
     const subId = generateUUID();
     const newSub: any = {
       id: subId,
       customer_name: isDbMultiTenant ? showAssignSubModal.name : `${laundryId}|${showAssignSubModal.name}`,
       customer_phone: isDbMultiTenant ? showAssignSubModal.phone : `${laundryId}|${showAssignSubModal.phone}`,
       package_id: pkg.id,
-      items_remaining: pkg.total_items,
-      total_items: pkg.total_items,
+      items_remaining: initialBalance,
+      total_items: initialBalance,
       expiry_date: expiryIso,
       is_active: true
     };
@@ -4324,12 +4407,22 @@ const App: React.FC = () => {
       newSub.laundry_id = laundryId;
     }
 
+    const normTargetPhone = normalizePhone(showAssignSubModal.phone);
+    const oldSubIdsToDeactivate = subscriptions
+      .filter(s => normalizePhone(s.customer_phone) === normTargetPhone && s.is_active)
+      .map(s => s.id);
+
     const localSub = {
       ...newSub,
       customer_name: cleanTenantString(newSub.customer_name),
       customer_phone: cleanTenantString(newSub.customer_phone)
     };
-    const nextSubs = [localSub, ...subscriptions];
+    const nextSubs = [
+      localSub,
+      ...subscriptions
+        .filter(s => normalizePhone(s.customer_phone) !== normTargetPhone || (s.is_active && Number(s.items_remaining || 0) > 0))
+        .map(s => (normalizePhone(s.customer_phone) === normTargetPhone ? { ...s, is_active: false } : s))
+    ];
     setSubscriptions(nextSubs);
     try {
       if (laundryId) localStorage.setItem(`laundry_subscriptions_${laundryId}`, JSON.stringify(nextSubs));
@@ -4348,6 +4441,9 @@ const App: React.FC = () => {
 
     if (isBrowserOnline()) {
       try {
+        for (const oldId of oldSubIdsToDeactivate) {
+          await supabase.from('subscriptions').update({ is_active: false }).eq('id', oldId);
+        }
         const { error } = await supabase.from('subscriptions').insert([newSub]);
         if (error) throw error;
         alert(`تم تفعيل اشتراك ${pkg.name} للعميل بنجاح ✅`);
@@ -4362,10 +4458,11 @@ const App: React.FC = () => {
   };
 
   const updateSubscriptionBalance = async (subId: string, newBalance: number) => {
-    const safeBalance = Math.max(0, newBalance);
+    const safeBalance = roundCurrency(Math.max(0, newBalance));
+    const nextIsActive = safeBalance > 0;
     setSubscriptions(prev => {
       const updated = prev.map(s => 
-        s.id === subId ? { ...s, items_remaining: safeBalance } : s
+        s.id === subId ? { ...s, items_remaining: safeBalance, is_active: nextIsActive } : s
       );
       try {
         const laundryId = userProfile?.laundry_id;
@@ -4377,14 +4474,14 @@ const App: React.FC = () => {
 
     if (isBrowserOnline()) {
       try {
-        const { error } = await supabase.from('subscriptions').update({ items_remaining: safeBalance }).eq('id', subId);
+        const { error } = await supabase.from('subscriptions').update({ items_remaining: safeBalance, is_active: nextIsActive }).eq('id', subId);
         if (error) throw error;
       } catch (e: any) {
         console.warn("Failed to update balance in DB, queuing offline action:", e);
-        addOfflineAction({ type: 'UPDATE_SUBSCRIPTION_BALANCE', payload: { subId, items_remaining: safeBalance } });
+        addOfflineAction({ type: 'UPDATE_SUBSCRIPTION_BALANCE', payload: { subId, items_remaining: safeBalance, is_active: nextIsActive } });
       }
     } else {
-      addOfflineAction({ type: 'UPDATE_SUBSCRIPTION_BALANCE', payload: { subId, items_remaining: safeBalance } });
+      addOfflineAction({ type: 'UPDATE_SUBSCRIPTION_BALANCE', payload: { subId, items_remaining: safeBalance, is_active: nextIsActive } });
     }
   };
 
@@ -5151,10 +5248,26 @@ const App: React.FC = () => {
     });
   };
 
-  const handleCreateOrder = async () => {
+  const handleCreateOrder = async (skipFinishedSubAlert = false) => {
     if (!newOrder.customer_name || !newOrder.customer_phone) return alert('يرجى إدخال اسم العميل ورقم هاتفه');
     if (newOrder.items.length === 0 && newOrder.custom_adjustment === 0) return alert('يرجى إضافة قطعة واحدة على الأقل');
-    
+
+    const preCheckActiveSub = getCustomerSubscription(newOrder.customer_phone);
+    const preCheckFinishedSub = !preCheckActiveSub && !selectedOrderPackageId
+      ? getFinishedCustomerSubscription(newOrder.customer_phone)
+      : undefined;
+
+    if (!skipFinishedSubAlert && preCheckFinishedSub) {
+      const finPkg = subscriptionPackages.find(p => p.id === preCheckFinishedSub.package_id);
+      setShowFinishedSubAlert({
+        customerName: newOrder.customer_name,
+        customerPhone: newOrder.customer_phone,
+        packageName: finPkg?.name || 'باقة الاشتراك',
+        isZeroBalance: Number(preCheckFinishedSub.items_remaining || 0) <= 0
+      });
+      return;
+    }
+
     if (isSubmittingOrderRef.current) {
       console.warn("Order submission already in progress. Ignoring duplicate click.");
       return;
@@ -5177,11 +5290,13 @@ const App: React.FC = () => {
     try {
       let activeSubId: string | undefined = undefined;
       let activeSubRemaining: number = 0;
+      let activeSubPackageId: string | undefined = undefined;
 
       const existingSub = getCustomerSubscription(newOrder.customer_phone);
       if (existingSub) {
         activeSubId = existingSub.id;
         activeSubRemaining = existingSub.items_remaining;
+        activeSubPackageId = existingSub.package_id;
       }
 
       // Create subscription first if a subscription package is selected and customer has no active sub
@@ -5189,6 +5304,7 @@ const App: React.FC = () => {
         const pkg = subscriptionPackages.find(p => p.id === selectedOrderPackageId);
         if (pkg) {
           const expiryIso = safeAddDaysISO(pkg.duration_days);
+          const initialBalance = isMonetaryPackage(pkg) ? getPackageTotalCredit(pkg) : pkg.total_items;
 
           const subId = generateUUID();
           const newSub: any = {
@@ -5196,8 +5312,8 @@ const App: React.FC = () => {
             customer_name: isDbMultiTenant ? newOrder.customer_name : `${laundryId}|${newOrder.customer_name}`,
             customer_phone: isDbMultiTenant ? newOrder.customer_phone : `${laundryId}|${newOrder.customer_phone}`,
             package_id: pkg.id,
-            items_remaining: pkg.total_items,
-            total_items: pkg.total_items,
+            items_remaining: initialBalance,
+            total_items: initialBalance,
             expiry_date: expiryIso,
             is_active: true,
             laundry_id: laundryId
@@ -5217,6 +5333,7 @@ const App: React.FC = () => {
 
           activeSubId = newSub.id;
           activeSubRemaining = newSub.total_items;
+          activeSubPackageId = pkg.id;
 
           // Add to local subscriptions state and cache
           const localSub = {
@@ -5320,9 +5437,22 @@ const App: React.FC = () => {
         // Deduct from subscription if applicable (Only if payment method is explicitly 'Subscription')
         const orderPaymentMethod = newOrder.is_free ? 'Free' : newOrder.payment_method;
         if (activeSubId && orderPaymentMethod === 'Subscription') {
+          const activePkg = subscriptionPackages.find(p => p.id === activeSubPackageId);
           const totalItemsInOrder = newOrder.items.reduce((acc, i) => acc + i.quantity, 0);
-          if (totalItemsInOrder > 0) {
-            await updateSubscriptionBalance(activeSubId, activeSubRemaining - totalItemsInOrder);
+          const deductAmount = isMonetaryPackage(activePkg) ? roundCurrency(currentTotal) : totalItemsInOrder;
+          if (deductAmount > 0) {
+            const nextRemaining = roundCurrency(Math.max(0, activeSubRemaining - deductAmount));
+            await updateSubscriptionBalance(activeSubId, nextRemaining);
+            if (nextRemaining <= 0) {
+              const custName = createdOrder.customer_name;
+              const custPhone = createdOrder.customer_phone;
+              setToastNotification({
+                type: 'warning',
+                message: `تنبيه: وصل رصيد اشتراك العميل (${custName}) إلى 0 وتم إخراجه من الباقة، ويحتاج لإعادة الاشتراك في الطلبات القادمة.`,
+                actionLabel: 'إعادة اشتراك',
+                onAction: () => setShowAssignSubModal({ name: custName, phone: custPhone })
+              });
+            }
           }
         }
 
@@ -5539,48 +5669,61 @@ const App: React.FC = () => {
         const oldUsedSub = originalOrder.payment_method === 'Subscription';
         const newUsedSub = updatedOrder.payment_method === 'Subscription';
 
-        const oldTotalItems = originalOrder.items.reduce((acc, i) => acc + i.quantity, 0);
-        const newTotalItems = updatedOrder.items.reduce((acc, i) => acc + i.quantity, 0);
+        const getSubDeductionForOrder = (ord: Order, sub?: Subscription | null) => {
+          const pkg = subscriptionPackages.find(p => p.id === sub?.package_id);
+          return isMonetaryPackage(pkg)
+            ? roundCurrency(ord.total || 0)
+            : ord.items.reduce((acc, i) => acc + i.quantity, 0);
+        };
 
         if (oldUsedSub && newUsedSub) {
           if (originalOrder.customer_phone === updatedOrder.customer_phone) {
-            const diff = oldTotalItems - newTotalItems;
-            if (diff !== 0) {
-              const sub = getCustomerSubscription(updatedOrder.customer_phone);
-              if (sub) {
+            const sub = getCustomerSubscription(updatedOrder.customer_phone);
+            if (sub) {
+              const oldDeduct = getSubDeductionForOrder(originalOrder, sub);
+              const newDeduct = getSubDeductionForOrder(updatedOrder, sub);
+              const diff = roundCurrency(oldDeduct - newDeduct);
+              if (diff !== 0) {
                 await updateSubscriptionBalance(sub.id, sub.items_remaining + diff);
               }
             }
           } else {
-            const oldSub = getCustomerSubscription(originalOrder.customer_phone);
+            const oldSub = getCustomerSubscription(originalOrder.customer_phone) ||
+              subscriptions.find(s => normalizePhone(s.customer_phone) === normalizePhone(originalOrder.customer_phone));
             if (oldSub) {
-              await updateSubscriptionBalance(oldSub.id, oldSub.items_remaining + oldTotalItems);
+              const oldDeduct = getSubDeductionForOrder(originalOrder, oldSub);
+              await updateSubscriptionBalance(oldSub.id, oldSub.items_remaining + oldDeduct);
             }
             const newSub = getCustomerSubscription(updatedOrder.customer_phone);
             if (newSub) {
-              await updateSubscriptionBalance(newSub.id, newSub.items_remaining - newTotalItems);
+              const newDeduct = getSubDeductionForOrder(updatedOrder, newSub);
+              await updateSubscriptionBalance(newSub.id, newSub.items_remaining - newDeduct);
             }
           }
         } else if (oldUsedSub && !newUsedSub) {
-          const oldSub = getCustomerSubscription(originalOrder.customer_phone);
+          const oldSub = getCustomerSubscription(originalOrder.customer_phone) ||
+            subscriptions.find(s => normalizePhone(s.customer_phone) === normalizePhone(originalOrder.customer_phone));
           if (oldSub) {
-            await updateSubscriptionBalance(oldSub.id, oldSub.items_remaining + oldTotalItems);
+            const oldDeduct = getSubDeductionForOrder(originalOrder, oldSub);
+            await updateSubscriptionBalance(oldSub.id, oldSub.items_remaining + oldDeduct);
           }
         } else if (!oldUsedSub && newUsedSub) {
           const newSub = getCustomerSubscription(updatedOrder.customer_phone);
           if (newSub) {
-            await updateSubscriptionBalance(newSub.id, newSub.items_remaining - newTotalItems);
+            const newDeduct = getSubDeductionForOrder(updatedOrder, newSub);
+            await updateSubscriptionBalance(newSub.id, newSub.items_remaining - newDeduct);
           }
         }
       }
 
       if (editedSubscription) {
+        const editedActive = Boolean(editedSubscription.is_active) && Number(editedSubscription.items_remaining || 0) > 0;
         const dbSubPayload: any = {
           package_id: editedSubscription.package_id,
           items_remaining: editedSubscription.items_remaining,
           total_items: editedSubscription.total_items,
           expiry_date: editedSubscription.expiry_date,
-          is_active: editedSubscription.is_active,
+          is_active: editedActive,
           customer_name: isDbMultiTenant ? editedSubscription.customer_name : `${laundryId}|${editedSubscription.customer_name}`,
           customer_phone: isDbMultiTenant ? editedSubscription.customer_phone : `${laundryId}|${editedSubscription.customer_phone}`
         };
@@ -7650,6 +7793,11 @@ const App: React.FC = () => {
                   {(() => {
                     const sub = getCustomerSubscription(newOrder.customer_phone);
                     if (sub) {
+                      const subPkg = subscriptionPackages.find(p => p.id === sub.package_id);
+                      const isMoney = isMonetaryPackage(subPkg);
+                      const exceedsBalance = useSubscription && (isMoney
+                        ? currentTotal > Number(sub.items_remaining || 0)
+                        : newOrder.items.reduce((acc, i) => acc + i.quantity, 0) > Number(sub.items_remaining || 0));
                       return (
                         <div className="p-3.5 bg-emerald-50/80 rounded-2xl border border-emerald-200/80 space-y-2.5">
                           <div className="flex items-center justify-between">
@@ -7660,8 +7808,8 @@ const App: React.FC = () => {
                               <div>
                                 <p className="text-[10px] font-black text-emerald-700 uppercase">اشتراك نشط</p>
                                 <div className="flex items-center gap-1">
-                                  <span className="text-xs font-black text-emerald-900 font-mono">{sub.items_remaining}</span>
-                                  <span className="text-[10px] font-bold text-emerald-700">/ {sub.total_items} قطعة متبقية</span>
+                                  <span className="text-xs font-black text-emerald-900 font-mono">{formatSubValue(sub.items_remaining)}</span>
+                                  <span className="text-[10px] font-bold text-emerald-700">/ {formatSubValue(sub.total_items)} {isMoney ? 'ر.س متبقية' : 'قطعة متبقية'}</span>
                                 </div>
                               </div>
                             </div>
@@ -7669,6 +7817,12 @@ const App: React.FC = () => {
                               <span>ينتهي: {safeFormatDate(sub.expiry_date)}</span>
                             </div>
                           </div>
+                          {exceedsBalance && (
+                            <div className="p-2 bg-amber-100/90 border border-amber-300 rounded-xl text-[11px] font-black text-amber-900 flex items-center gap-1.5">
+                              <AlertTriangle size={14} className="text-amber-700 shrink-0" />
+                              <span>الطلب أكبر من المتبقي في الباقة — سيصبح الرصيد 0 ويخرج العميل من الباقة</span>
+                            </div>
+                          )}
                           <div className="flex items-center gap-1.5 p-1 bg-white/80 rounded-xl border border-emerald-200/60 text-xs">
                             <button
                               type="button"
@@ -7693,6 +7847,40 @@ const App: React.FC = () => {
                               دفع خارجي 💵
                             </button>
                           </div>
+                        </div>
+                      );
+                    }
+                    const finishedSub = getFinishedCustomerSubscription(newOrder.customer_phone);
+                    if (finishedSub) {
+                      const finPkg = subscriptionPackages.find(p => p.id === finishedSub.package_id);
+                      const isZero = Number(finishedSub.items_remaining || 0) <= 0;
+                      return (
+                        <div className="p-3.5 bg-red-50/90 rounded-2xl border border-red-200 space-y-2.5">
+                          <div className="flex items-center justify-between">
+                            <div className="flex items-center gap-2.5">
+                              <div className="w-8 h-8 bg-red-500 text-white rounded-xl flex items-center justify-center shadow-xs shrink-0">
+                                <AlertTriangle size={16} />
+                              </div>
+                              <div>
+                                <p className="text-[10px] font-black text-red-700 uppercase">اشتراك منتهي ({finPkg?.name || 'الباقة'})</p>
+                                <p className="text-xs font-black text-red-900">
+                                  {isZero
+                                    ? 'انتهى رصيد الاشتراك (0) — تم إخراج العميل ويحتاج إعادة الاشتراك'
+                                    : 'انتهت صلاحية الاشتراك — يحتاج العميل لإعادة الاشتراك'}
+                                </p>
+                              </div>
+                            </div>
+                          </div>
+                          <button 
+                            type="button"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              setShowAssignSubModal({ name: newOrder.customer_name || finishedSub.customer_name || 'عميل جديد', phone: newOrder.customer_phone });
+                            }}
+                            className="w-full bg-red-600 hover:bg-red-700 active:scale-98 text-white py-2 rounded-xl font-black text-xs transition-all flex items-center justify-center gap-1.5 shadow-xs"
+                          >
+                            <PlusCircle size={14} /> إعادة الاشتراك / تفعيل باقة جديدة
+                          </button>
                         </div>
                       );
                     }
@@ -8026,7 +8214,7 @@ const App: React.FC = () => {
 
                 <button 
                   disabled={loading || (newOrder.items.length === 0 && newOrder.custom_adjustment === 0)} 
-                  onClick={handleCreateOrder} 
+                  onClick={() => handleCreateOrder(false)} 
                   className="w-full bg-white text-indigo-950 py-3.5 rounded-2xl font-black text-base hover:bg-indigo-50 active:scale-98 transition-all flex items-center justify-center gap-2.5 shadow-lg disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
                 >
                   {loading ? <Loader2 className="animate-spin" size={20} /> : <><Printer size={20} className="text-indigo-600" /> حفظ وطباعة الفاتورة</>}
@@ -8100,24 +8288,30 @@ const App: React.FC = () => {
                             <div><p className="text-[9px] font-black text-slate-400 uppercase mb-1">الحالة</p><select className="w-full bg-transparent font-black text-indigo-700 text-xs outline-none" value={order.status} onChange={e => updateOrderStatus(order.id, e.target.value as any)}>{Object.entries(statusArabic).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></div>
                             <div className="text-left border-r pr-3 border-slate-200"><p className="text-[9px] font-black text-slate-400 uppercase mb-1">الإجمالي</p><p className={`text-sm font-black ${order.is_paid ? 'text-emerald-600' : 'text-red-500'}`}>{order.total.toFixed(2)} ر.س</p></div>
                          </div>
-                          {getCustomerSubscription(order.customer_phone) && (
-                            <div className="mb-6 p-4 bg-emerald-50 rounded-3xl border border-emerald-100 flex items-center justify-between">
-                              <div className="flex items-center gap-2">
-                                <CreditCard size={16} className="text-emerald-600" />
-                                <div>
-                                  <p className="text-[9px] font-black text-slate-400 uppercase">الرصيد المتبقي</p>
-                                  <div className="flex items-center gap-1">
-                                    <span className="text-sm font-black text-emerald-700">{getCustomerSubscription(order.customer_phone)?.items_remaining}</span>
-                                    <span className="text-[10px] font-bold text-emerald-600">قطعة</span>
+                          {(() => {
+                            const orderSub = getCustomerSubscription(order.customer_phone);
+                            if (!orderSub) return null;
+                            const orderSubPkg = subscriptionPackages.find(p => p.id === orderSub.package_id);
+                            const isMoney = isMonetaryPackage(orderSubPkg);
+                            return (
+                              <div className="mb-6 p-4 bg-emerald-50 rounded-3xl border border-emerald-100 flex items-center justify-between">
+                                <div className="flex items-center gap-2">
+                                  <CreditCard size={16} className="text-emerald-600" />
+                                  <div>
+                                    <p className="text-[9px] font-black text-slate-400 uppercase">الرصيد المتبقي</p>
+                                    <div className="flex items-center gap-1">
+                                      <span className="text-sm font-black text-emerald-700">{formatSubValue(orderSub.items_remaining)}</span>
+                                      <span className="text-[10px] font-bold text-emerald-600">{isMoney ? 'ر.س' : 'قطعة'}</span>
+                                    </div>
                                   </div>
                                 </div>
+                                <div className="text-left">
+                                  <p className="text-[9px] font-black text-slate-400 uppercase">المنتهي في</p>
+                                  <p className="text-[10px] font-bold text-emerald-600">{safeFormatDate(orderSub.expiry_date)}</p>
+                                </div>
                               </div>
-                              <div className="text-left">
-                                <p className="text-[9px] font-black text-slate-400 uppercase">المنتهي في</p>
-                                <p className="text-[10px] font-bold text-emerald-600">{safeFormatDate(getCustomerSubscription(order.customer_phone)?.expiry_date)}</p>
-                              </div>
-                            </div>
-                          )}
+                            );
+                          })()}
                           {order.payment_method === 'Free' && (
                             <div className="mb-4 px-4 py-2 bg-emerald-500 text-white rounded-xl text-center text-xs font-black shadow-sm">
                               هذا الطلب مجاني 🎁
@@ -8203,25 +8397,44 @@ const App: React.FC = () => {
                     <p className="text-slate-400 font-bold text-sm">إدارة باقات العملاء المسبقة الدفع</p>
                   </div>
                 </div>
-                <button onClick={() => { setEditingPackageId(null); setPackageForm({ name: '', total_items: '', price: '', duration_days: 30, discount_percent: '', isUnlimitedDays: false }); setShowPackageModal(true); }} className="bg-indigo-600 text-white px-8 py-4 rounded-2xl font-black flex items-center gap-3 shadow-lg shadow-indigo-100">
+                <button onClick={() => { setEditingPackageId(null); setPackageForm({ name: '', total_items: '', price: '', free_price: '', packageMode: 'items', duration_days: 30, discount_percent: '', isUnlimitedDays: false }); setShowPackageModal(true); }} className="bg-indigo-600 text-white px-8 py-4 rounded-2xl font-black flex items-center gap-3 shadow-lg shadow-indigo-100">
                   <PlusCircle size={20} /> إنشاء باقة جديدة
                 </button>
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-                {subscriptionPackages.map(pkg => (
+                {subscriptionPackages.map(pkg => {
+                  const isMoney = isMonetaryPackage(pkg);
+                  const totalCredit = getPackageTotalCredit(pkg);
+                  const freeAmount = Number(pkg.free_price || 0);
+                  const durationText = pkg.duration_days === 0 || pkg.duration_days >= 36500 ? 'لا محدود' : `${pkg.duration_days} يوم`;
+                  return (
                   <div key={pkg.id} className="bg-indigo-900 text-white rounded-[2rem] p-8 shadow-xl relative overflow-hidden group hover:scale-[1.02] transition-all">
                     <div className="absolute top-0 right-0 w-24 h-24 bg-white/10 rounded-bl-full -mr-12 -mt-12 group-hover:scale-150 transition-all"></div>
                     <h4 className="text-lg font-black mb-1">{pkg.name}</h4>
                     <p className="text-indigo-300 text-xs mb-6">
-                      {pkg.total_items} قطعة / {pkg.duration_days === 0 || pkg.duration_days >= 36500 ? 'لا محدود' : `${pkg.duration_days} يوم`}
+                      {isMoney ? `رصيد ${formatSubValue(totalCredit)} ريال` : `${pkg.total_items} قطعة`} / {durationText}
                     </p>
-                    <div className="flex items-end gap-1.5 mb-8">
-                      <span className="text-4xl font-black">{pkg.price === 0 ? '0' : pkg.price}</span>
-                      <span className="text-sm font-bold opacity-60 mb-1">{pkg.price === 0 ? 'ريال (مجاني)' : 'ريال'}</span>
+                    <div className="mb-8">
+                      <div className="flex items-end gap-1.5">
+                        <span className="text-4xl font-black">{pkg.price === 0 ? '0' : formatSubValue(pkg.price)}</span>
+                        <span className="text-sm font-bold opacity-60 mb-1">{pkg.price === 0 ? 'ريال (مجاني)' : 'ريال'}</span>
+                      </div>
+                      {isMoney && freeAmount > 0 && (
+                        <div className="mt-2 inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-emerald-500/20 border border-emerald-400/30 text-emerald-200 text-xs font-black">
+                          <span>+ {formatSubValue(freeAmount)} ريال مجاني</span>
+                          <span className="opacity-75">(إجمالي الاستخدام: {formatSubValue(totalCredit)} ريال)</span>
+                        </div>
+                      )}
                     </div>
                     <ul className="space-y-3 mb-8 text-sm font-medium">
                       <li className="flex items-center gap-2"><Check size={16} className="text-indigo-400" /> غسيل وكي</li>
+                      {isMoney && (
+                        <li className="flex items-center gap-2 text-emerald-300 font-bold">
+                          <Check size={16} className="text-emerald-300" />
+                          رصيد متاح للاستخدام: <strong>{formatSubValue(totalCredit)} ريال</strong>
+                        </li>
+                      )}
                       <li className="flex items-center gap-2">
                         <Check size={16} className="text-indigo-400" /> 
                         صالحة لمدة: <strong>{pkg.duration_days === 0 || pkg.duration_days >= 36500 ? 'غير محدودة (لا تنتهي)' : `${pkg.duration_days} يوم`}</strong>
@@ -8245,72 +8458,140 @@ const App: React.FC = () => {
                       </button>
                     </div>
                   </div>
-                ))}
+                );})}
               </div>
             </div>
 
-            {subscriptions.length > 0 && (
-              <div className="bg-white rounded-[2.5rem] p-10 shadow-sm border border-slate-100">
-                <h3 className="text-xl font-black mb-8">العملاء المشتركين حالياً</h3>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-right">
-                    <thead>
-                      <tr className="border-b border-slate-100">
-                        <th className="pb-4 font-black text-slate-400 text-sm">العميل</th>
-                        <th className="pb-4 font-black text-slate-400 text-sm">الباقة</th>
-                        <th className="pb-4 font-black text-slate-400 text-sm">الرصيد المتبقي</th>
-                        <th className="pb-4 font-black text-slate-400 text-sm">تاريخ الانتهاء</th>
-                        <th className="pb-4 font-black text-slate-400 text-sm">الحالة</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-50">
-                      {subscriptions.map(sub => {
-                        const pkg = subscriptionPackages.find(p => p.id === sub.package_id);
-                        const isExpired = sub.expiry_date && !isNaN(new Date(sub.expiry_date).getTime()) ? new Date(sub.expiry_date) < new Date() : true;
-                        return (
-                          <tr key={sub.id} className="hover:bg-slate-50/50 transition-all">
-                            <td className="py-6">
-                              <p className="font-black text-slate-800">{sub.customer_name}</p>
-                              <p className="text-xs text-slate-400">{sub.customer_phone}</p>
-                            </td>
-                            <td className="py-6 font-bold text-indigo-600">{pkg?.name || 'باقة محذوفة'}</td>
-                            <td className="py-6">
-                              <div className="flex items-center gap-2">
-                                <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden max-w-[100px]">
-                                  <div 
-                                    className="bg-emerald-500 h-full" 
-                                    style={{ width: `${(sub.items_remaining / sub.total_items) * 100}%` }}
-                                  ></div>
-                                </div>
-                                <div className="flex items-center gap-1">
-                                  <input 
-                                    type="number" 
-                                    className="w-12 bg-slate-50 border border-slate-200 rounded px-1 py-0.5 text-xs font-black text-center"
-                                    value={sub.items_remaining}
-                                    onChange={(e) => updateSubscriptionBalance(sub.id, parseInt(e.target.value) || 0)}
-                                  />
-                                  <span className="text-xs font-bold text-slate-400">/ {sub.total_items}</span>
-                                </div>
-                              </div>
-                            </td>
-                            <td className="py-6 text-sm font-bold text-slate-500">
-                              {safeFormatDate(sub.expiry_date)}
-                            </td>
-                            <td className="py-6">
-                              <span className={`px-3 py-1 rounded-full text-[10px] font-black ${
-                                !isExpired && sub.is_active ? 'bg-emerald-100 text-emerald-700' : 'bg-red-100 text-red-700'
-                              }`}>
-                                {!isExpired && sub.is_active ? 'نشط' : 'منتهي'}
-                              </span>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
+            {(() => {
+              const isSubCurrentlyActive = (sub: Subscription) => {
+                const isExpired = sub.expiry_date && !isNaN(new Date(sub.expiry_date).getTime()) ? new Date(sub.expiry_date) < new Date() : true;
+                return sub.is_active && Number(sub.items_remaining || 0) > 0 && !isExpired;
+              };
+              const activeSubsList = subscriptions.filter(isSubCurrentlyActive);
+              const activePhonesSet = new Set(activeSubsList.map(s => normalizePhone(s.customer_phone)));
+              const finishedSubsList = subscriptions.filter(s => !isSubCurrentlyActive(s) && !activePhonesSet.has(normalizePhone(s.customer_phone)));
+
+              return (
+                <>
+                  <div className="bg-white rounded-[2.5rem] p-10 shadow-sm border border-slate-100">
+                    <h3 className="text-xl font-black mb-8">العملاء المشتركين حالياً ({activeSubsList.length})</h3>
+                    {activeSubsList.length === 0 ? (
+                      <p className="text-sm font-bold text-slate-400">لا يوجد عملاء مشتركين برصيد نشط حالياً.</p>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-right">
+                          <thead>
+                            <tr className="border-b border-slate-100">
+                              <th className="pb-4 font-black text-slate-400 text-sm">العميل</th>
+                              <th className="pb-4 font-black text-slate-400 text-sm">الباقة</th>
+                              <th className="pb-4 font-black text-slate-400 text-sm">الرصيد المتبقي</th>
+                              <th className="pb-4 font-black text-slate-400 text-sm">تاريخ الانتهاء</th>
+                              <th className="pb-4 font-black text-slate-400 text-sm">الحالة</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-50">
+                            {activeSubsList.map(sub => {
+                              const pkg = subscriptionPackages.find(p => p.id === sub.package_id);
+                              const isMoney = isMonetaryPackage(pkg);
+                              const progressPct = sub.total_items > 0 ? Math.min(100, Math.max(0, (sub.items_remaining / sub.total_items) * 100)) : 0;
+                              return (
+                                <tr key={sub.id} className="hover:bg-slate-50/50 transition-all">
+                                  <td className="py-6">
+                                    <p className="font-black text-slate-800">{sub.customer_name}</p>
+                                    <p className="text-xs text-slate-400">{sub.customer_phone}</p>
+                                  </td>
+                                  <td className="py-6 font-bold text-indigo-600">{pkg?.name || 'باقة محذوفة'}</td>
+                                  <td className="py-6">
+                                    <div className="flex items-center gap-2">
+                                      <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden max-w-[100px]">
+                                        <div 
+                                          className="bg-emerald-500 h-full" 
+                                          style={{ width: `${progressPct}%` }}
+                                        ></div>
+                                      </div>
+                                      <div className="flex items-center gap-1">
+                                        <input 
+                                          type="number" 
+                                          step={isMoney ? '0.01' : '1'}
+                                          className="w-16 bg-slate-50 border border-slate-200 rounded px-1 py-0.5 text-xs font-black text-center"
+                                          value={sub.items_remaining}
+                                          onChange={(e) => updateSubscriptionBalance(sub.id, parseFloat(e.target.value) || 0)}
+                                        />
+                                        <span className="text-xs font-bold text-slate-400">/ {formatSubValue(sub.total_items)} {isMoney ? 'ر.س' : ''}</span>
+                                      </div>
+                                    </div>
+                                  </td>
+                                  <td className="py-6 text-sm font-bold text-slate-500">
+                                    {safeFormatDate(sub.expiry_date)}
+                                  </td>
+                                  <td className="py-6">
+                                    <span className="px-3 py-1 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-700">
+                                      نشط
+                                    </span>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+
+                  {finishedSubsList.length > 0 && (
+                    <div className="bg-white rounded-[2.5rem] p-10 shadow-sm border border-red-100">
+                      <h3 className="text-xl font-black mb-2 text-red-700">عملاء انتهى اشتراكهم ({finishedSubsList.length})</h3>
+                      <p className="text-xs font-bold text-slate-400 mb-6">تم إخراج هؤلاء العملاء من الباقة ويحتاجون لإعادة الاشتراك</p>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-right">
+                          <thead>
+                            <tr className="border-b border-slate-100">
+                              <th className="pb-4 font-black text-slate-400 text-sm">العميل</th>
+                              <th className="pb-4 font-black text-slate-400 text-sm">الباقة السابقة</th>
+                              <th className="pb-4 font-black text-slate-400 text-sm">الرصيد المتبقي</th>
+                              <th className="pb-4 font-black text-slate-400 text-sm">الحالة</th>
+                              <th className="pb-4 font-black text-slate-400 text-sm">إجراء</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-50">
+                            {finishedSubsList.map(sub => {
+                              const pkg = subscriptionPackages.find(p => p.id === sub.package_id);
+                              const isMoney = isMonetaryPackage(pkg);
+                              return (
+                                <tr key={sub.id} className="hover:bg-red-50/30 transition-all">
+                                  <td className="py-5">
+                                    <p className="font-black text-slate-800">{sub.customer_name}</p>
+                                    <p className="text-xs text-slate-400">{sub.customer_phone}</p>
+                                  </td>
+                                  <td className="py-5 font-bold text-slate-600">{pkg?.name || 'باقة محذوفة'}</td>
+                                  <td className="py-5 font-mono text-xs font-black text-red-600">
+                                    {formatSubValue(sub.items_remaining)} / {formatSubValue(sub.total_items)} {isMoney ? 'ر.س' : 'قطعة'}
+                                  </td>
+                                  <td className="py-5">
+                                    <span className="px-3 py-1 rounded-full text-[10px] font-black bg-red-100 text-red-700">
+                                      منتهي (خارج الباقة)
+                                    </span>
+                                  </td>
+                                  <td className="py-5">
+                                    <button
+                                      type="button"
+                                      onClick={() => setShowAssignSubModal({ name: sub.customer_name, phone: sub.customer_phone })}
+                                      className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black transition-all flex items-center gap-1.5"
+                                    >
+                                      <PlusCircle size={13} /> إعادة الاشتراك
+                                    </button>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           </div>
         )}
 
@@ -9348,7 +9629,7 @@ const App: React.FC = () => {
                               <td className="py-3.5 px-4 text-center">
                                 {client.hasSubscription ? (
                                   <span className="font-mono text-xs text-slate-700 bg-slate-50 py-1 px-2 rounded-lg border border-slate-100">
-                                    {client.itemsRemaining} / {client.totalItems} قطعة
+                                    {formatSubValue(client.itemsRemaining)} / {formatSubValue(client.totalItems)} {client.subscriptionIsMonetary ? 'ر.س' : 'قطعة'}
                                   </span>
                                 ) : (
                                   <span className="text-xs text-slate-300 font-bold">-</span>
@@ -11476,7 +11757,7 @@ const App: React.FC = () => {
                 onClick={() => { 
                   setShowPackageModal(false); 
                   setEditingPackageId(null); 
-                  setPackageForm({ name: '', total_items: 0, price: 0, duration_days: 30, discount_percent: 0, isUnlimitedDays: false }); 
+                  setPackageForm({ name: '', total_items: '', price: '', free_price: '', packageMode: 'items', duration_days: 30, discount_percent: '', isUnlimitedDays: false }); 
                 }} 
                 className="p-2 bg-slate-100 rounded-xl text-slate-500 hover:text-red-500 transition-all"
               >
@@ -11495,37 +11776,107 @@ const App: React.FC = () => {
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-4">
-                <div className="space-y-2">
-                  <label className="text-xs font-black text-slate-400 uppercase">عدد القطع</label>
-                  <input 
-                    type="number" 
-                    placeholder="30" 
-                    className="w-full px-5 py-4 bg-slate-50 border rounded-2xl outline-none font-bold text-slate-800 focus:border-indigo-500 transition-all" 
-                    value={packageForm.total_items} 
-                    onChange={e => setPackageForm({...packageForm, total_items: e.target.value})} 
-                  />
-                </div>
-                <div className="space-y-2">
-                  <div className="flex justify-between items-center">
-                    <label className="text-xs font-black text-slate-400 uppercase">السعر (ريال)</label>
-                    <button
-                      type="button"
-                      onClick={() => setPackageForm({ ...packageForm, price: 0 })}
-                      className="text-[10px] font-black text-indigo-600 hover:underline"
-                    >
-                      مجاني (0)
-                    </button>
-                  </div>
-                  <input 
-                    type="number" 
-                    placeholder="150" 
-                    className="w-full px-5 py-4 bg-slate-50 border rounded-2xl outline-none font-bold text-slate-800 focus:border-indigo-500 transition-all" 
-                    value={packageForm.price} 
-                    onChange={e => setPackageForm({...packageForm, price: e.target.value})} 
-                  />
-                </div>
+              <div className="grid grid-cols-2 gap-2 p-1.5 bg-slate-100 rounded-2xl">
+                <button
+                  type="button"
+                  onClick={() => setPackageForm({ ...packageForm, packageMode: 'items' })}
+                  className={`py-2.5 px-3 rounded-xl text-xs font-black transition-all ${
+                    packageForm.packageMode === 'items'
+                      ? 'bg-white text-indigo-700 shadow-xs'
+                      : 'text-slate-500 hover:text-slate-700'
+                  }`}
+                >
+                  باقة بعدد القطع
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPackageForm({ ...packageForm, packageMode: 'balance', total_items: '' })}
+                  className={`py-2.5 px-3 rounded-xl text-xs font-black transition-all ${
+                    packageForm.packageMode === 'balance'
+                      ? 'bg-indigo-600 text-white shadow-xs'
+                      : 'text-slate-500 hover:text-slate-700'
+                  }`}
+                >
+                  باقة رصيد (سعر + مجاني)
+                </button>
               </div>
+
+              {packageForm.packageMode === 'balance' ? (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-2 gap-4">
+                    <div className="space-y-2">
+                      <div className="flex justify-between items-center">
+                        <label className="text-xs font-black text-slate-400 uppercase">السعر (ريال)</label>
+                        <button
+                          type="button"
+                          onClick={() => setPackageForm({ ...packageForm, price: 0 })}
+                          className="text-[10px] font-black text-indigo-600 hover:underline"
+                        >
+                          مجاني (0)
+                        </button>
+                      </div>
+                      <input 
+                        type="number" 
+                        step="0.01"
+                        placeholder="100" 
+                        className="w-full px-5 py-4 bg-slate-50 border rounded-2xl outline-none font-bold text-slate-800 focus:border-indigo-500 transition-all" 
+                        value={packageForm.price} 
+                        onChange={e => setPackageForm({...packageForm, price: e.target.value})} 
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <label className="text-xs font-black text-emerald-600 uppercase">الرصيد المجاني (ريال)</label>
+                      <input 
+                        type="number" 
+                        step="0.01"
+                        placeholder="50" 
+                        className="w-full px-5 py-4 bg-emerald-50/60 border border-emerald-200 rounded-2xl outline-none font-bold text-emerald-900 focus:border-emerald-500 transition-all" 
+                        value={packageForm.free_price} 
+                        onChange={e => setPackageForm({...packageForm, free_price: e.target.value})} 
+                      />
+                    </div>
+                  </div>
+                  <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-2xl flex items-center justify-between text-xs">
+                    <span className="font-bold text-emerald-800">إجمالي الرصيد المتاح للعميل:</span>
+                    <span className="font-black text-emerald-700 font-mono">
+                      {formatSubValue((parseFloat(packageForm.price as any) || 0) + (parseFloat(packageForm.free_price as any) || 0))} ريال
+                    </span>
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-4">
+                  <div className="space-y-2">
+                    <label className="text-xs font-black text-slate-400 uppercase">عدد القطع</label>
+                    <input 
+                      type="number" 
+                      placeholder="30" 
+                      className="w-full px-5 py-4 bg-slate-50 border rounded-2xl outline-none font-bold text-slate-800 focus:border-indigo-500 transition-all" 
+                      value={packageForm.total_items} 
+                      onChange={e => setPackageForm({...packageForm, total_items: e.target.value})} 
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <div className="flex justify-between items-center">
+                      <label className="text-xs font-black text-slate-400 uppercase">السعر (ريال)</label>
+                      <button
+                        type="button"
+                        onClick={() => setPackageForm({ ...packageForm, price: 0 })}
+                        className="text-[10px] font-black text-indigo-600 hover:underline"
+                      >
+                        مجاني (0)
+                      </button>
+                    </div>
+                    <input 
+                      type="number" 
+                      step="0.01"
+                      placeholder="150" 
+                      className="w-full px-5 py-4 bg-slate-50 border rounded-2xl outline-none font-bold text-slate-800 focus:border-indigo-500 transition-all" 
+                      value={packageForm.price} 
+                      onChange={e => setPackageForm({...packageForm, price: e.target.value})} 
+                    />
+                  </div>
+                </div>
+              )}
 
               <div className="grid grid-cols-2 gap-4 pt-2 border-t border-slate-100">
                 {/* Duration Column */}
@@ -11962,7 +12313,11 @@ const App: React.FC = () => {
             </div>
             <div className="space-y-3">
               <p className="text-xs font-black text-slate-400 uppercase mb-2">اختر الباقة المناسبة</p>
-              {subscriptionPackages.map(pkg => (
+              {subscriptionPackages.map(pkg => {
+                const isMoney = isMonetaryPackage(pkg);
+                const totalCredit = getPackageTotalCredit(pkg);
+                const durationLabel = pkg.duration_days === 0 || pkg.duration_days >= 36500 ? 'لا محدود' : `${pkg.duration_days} يوم`;
+                return (
                 <button 
                   key={pkg.id} 
                   onClick={() => handleAssignSubscription(pkg.id)}
@@ -11971,12 +12326,14 @@ const App: React.FC = () => {
                   <div className="text-right">
                     <p className="font-black text-slate-800 group-hover:text-indigo-900">{pkg.name}</p>
                     <p className="text-xs font-bold text-slate-400">
-                      {pkg.total_items} قطعة - {pkg.duration_days === 0 || pkg.duration_days >= 36500 ? 'لا محدود' : `${pkg.duration_days} يوم`}
+                      {isMoney
+                        ? `رصيد ${formatSubValue(totalCredit)} ريال${(pkg.free_price || 0) > 0 ? ` (يشمل ${formatSubValue(pkg.free_price)} مجاني)` : ''} - ${durationLabel}`
+                        : `${pkg.total_items} قطعة - ${durationLabel}`}
                     </p>
                   </div>
-                  <p className="font-black text-indigo-600">{pkg.price === 0 ? 'مجاني' : `${pkg.price} ريال`}</p>
+                  <p className="font-black text-indigo-600">{pkg.price === 0 ? 'مجاني' : `${formatSubValue(pkg.price)} ريال`}</p>
                 </button>
-              ))}
+              );})}
             </div>
           </div>
         </div>
@@ -12680,7 +13037,11 @@ const App: React.FC = () => {
                           <div className="flex items-center justify-between text-xs">
                             <span className="text-slate-500">الرصيد المتبقي:</span>
                             <span className="font-extrabold text-emerald-700">
-                              {editedSubscription.items_remaining} قطعة / {editedSubscription.total_items} قطعة
+                              {(() => {
+                                const subPkg = subscriptionPackages.find(p => p.id === editedSubscription.package_id);
+                                const unit = isMonetaryPackage(subPkg) ? 'ر.س' : 'قطعة';
+                                return `${formatSubValue(editedSubscription.items_remaining)} ${unit} / ${formatSubValue(editedSubscription.total_items)} ${unit}`;
+                              })()}
                             </span>
                           </div>
                           <div className="flex items-center justify-between text-xs">
@@ -12725,11 +13086,12 @@ const App: React.FC = () => {
                                 const selectedPkg = subscriptionPackages.find(p => p.id === e.target.value);
                                 if (selectedPkg && editedSubscription) {
                                   const expIso = safeAddDaysISO(selectedPkg.duration_days);
+                                  const initBal = isMonetaryPackage(selectedPkg) ? getPackageTotalCredit(selectedPkg) : selectedPkg.total_items;
                                   setEditedSubscription({
                                     ...editedSubscription,
                                     package_id: selectedPkg.id,
-                                    total_items: selectedPkg.total_items,
-                                    items_remaining: selectedPkg.total_items,
+                                    total_items: initBal,
+                                    items_remaining: initBal,
                                     expiry_date: expIso
                                   });
                                 }
@@ -12737,7 +13099,9 @@ const App: React.FC = () => {
                               className="w-full bg-slate-50 border border-slate-200 p-2.5 rounded-xl text-xs font-black outline-none focus:border-indigo-500 text-right"
                             >
                               {subscriptionPackages.map(pkg => (
-                                <option key={pkg.id} value={pkg.id}>{pkg.name} ({pkg.total_items} قطعة - {pkg.price} ر.س)</option>
+                                <option key={pkg.id} value={pkg.id}>
+                                  {pkg.name} ({isMonetaryPackage(pkg) ? `رصيد ${formatSubValue(getPackageTotalCredit(pkg))} ر.س` : `${pkg.total_items} قطعة`} - {formatSubValue(pkg.price)} ر.س)
+                                </option>
                               ))}
                             </select>
                           </div>
@@ -12747,8 +13111,9 @@ const App: React.FC = () => {
                               <label className="block text-[10px] font-black text-slate-400 mb-1 text-right">الرصيد المتبقي</label>
                               <input
                                 type="number"
+                                step="any"
                                 value={editedSubscription.items_remaining}
-                                onChange={e => setEditedSubscription({ ...editedSubscription, items_remaining: parseInt(e.target.value) || 0 })}
+                                onChange={e => setEditedSubscription({ ...editedSubscription, items_remaining: parseFloat(e.target.value) || 0 })}
                                 className="w-full bg-slate-50 border border-slate-200 p-2 rounded-xl text-xs font-black text-center font-mono outline-none focus:border-indigo-500"
                               />
                             </div>
@@ -12756,8 +13121,9 @@ const App: React.FC = () => {
                               <label className="block text-[10px] font-black text-slate-400 mb-1 text-right">الرصيد الكلي</label>
                               <input
                                 type="number"
+                                step="any"
                                 value={editedSubscription.total_items}
-                                onChange={e => setEditedSubscription({ ...editedSubscription, total_items: parseInt(e.target.value) || 0 })}
+                                onChange={e => setEditedSubscription({ ...editedSubscription, total_items: parseFloat(e.target.value) || 0 })}
                                 className="w-full bg-slate-50 border border-slate-200 p-2 rounded-xl text-xs font-black text-center font-mono outline-none focus:border-indigo-500"
                               />
                             </div>
@@ -14141,6 +14507,62 @@ const App: React.FC = () => {
           });
         }}
       />
+
+      {/* Finished Subscription Alert Modal */}
+      {showFinishedSubAlert && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-md flex items-center justify-center z-[260] p-4 text-right" dir="rtl">
+          <div className="bg-white rounded-[2.5rem] w-full max-w-md p-8 shadow-2xl border border-red-100 animate-in zoom-in-95 space-y-6">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-12 h-12 rounded-2xl bg-red-100 text-red-600 flex items-center justify-center shrink-0">
+                  <AlertTriangle size={24} />
+                </div>
+                <div>
+                  <h3 className="text-lg font-black text-slate-900">انتهى اشتراك العميل</h3>
+                  <p className="text-xs font-bold text-red-600">{showFinishedSubAlert.customerName} ({showFinishedSubAlert.customerPhone})</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowFinishedSubAlert(null)}
+                className="p-2 bg-slate-100 rounded-xl text-slate-500 hover:text-red-500 transition-all"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="p-4 bg-red-50 border border-red-200 rounded-2xl text-xs font-bold text-red-900 leading-relaxed">
+              {showFinishedSubAlert.isZeroBalance
+                ? `رصيد اشتراك العميل في (${showFinishedSubAlert.packageName}) أصبح 0، وتم إخراج العميل من الباقة ويحتاج إلى إعادة الاشتراك من جديد.`
+                : `انتهت صلاحية اشتراك العميل في (${showFinishedSubAlert.packageName})، وتم إخراجه من الباقة ويحتاج إلى إعادة الاشتراك من جديد.`}
+            </div>
+
+            <div className="flex flex-col gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const target = { name: showFinishedSubAlert.customerName, phone: showFinishedSubAlert.customerPhone };
+                  setShowFinishedSubAlert(null);
+                  setShowAssignSubModal(target);
+                }}
+                className="w-full py-3.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-2xl font-black text-sm transition-all flex items-center justify-center gap-2 shadow-lg shadow-indigo-100"
+              >
+                <PlusCircle size={18} /> إعادة الاشتراك الآن
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowFinishedSubAlert(null);
+                  handleCreateOrder(true);
+                }}
+                className="w-full py-3.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-2xl font-black text-xs transition-all"
+              >
+                متابعة حفظ الطلب بدون اشتراك (دفع عادي / آجل)
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Floating Global Toast Notification */}
       {toastNotification && (

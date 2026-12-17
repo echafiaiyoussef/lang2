@@ -636,8 +636,12 @@ export async function syncOfflineQueue(
         if (error) throw error;
         syncedCount++;
       } else if (action.type === 'UPDATE_SUBSCRIPTION_BALANCE') {
-        const { subId, items_remaining } = action.payload;
-        const { error } = await supabase.from('subscriptions').update({ items_remaining }).eq('id', subId);
+        const { subId, items_remaining, is_active } = action.payload;
+        const updateData: Record<string, any> = { items_remaining };
+        if (typeof is_active === 'boolean') {
+          updateData.is_active = is_active;
+        }
+        const { error } = await supabase.from('subscriptions').update(updateData).eq('id', subId);
         if (error) throw error;
         syncedCount++;
       } else if (action.type === 'CREATE_SUBSCRIPTION') {

@@ -1310,6 +1310,15 @@ const App: React.FC = () => {
     packageName: string;
     isZeroBalance: boolean;
   } | null>(null);
+  const [showExceedsSubAlert, setShowExceedsSubAlert] = useState<{
+    customerName: string;
+    customerPhone: string;
+    packageName: string;
+    remaining: number;
+    needed: number;
+    difference: number;
+    isMonetary: boolean;
+  } | null>(null);
   const [packageForm, setPackageForm] = useState<{
     name: string;
     total_items: number | string;
@@ -5248,7 +5257,7 @@ const App: React.FC = () => {
     });
   };
 
-  const handleCreateOrder = async (skipFinishedSubAlert = false) => {
+  const handleCreateOrder = async (skipFinishedSubAlert = false, skipExceedsSubAlert = false) => {
     if (!newOrder.customer_name || !newOrder.customer_phone) return alert('يرجى إدخال اسم العميل ورقم هاتفه');
     if (newOrder.items.length === 0 && newOrder.custom_adjustment === 0) return alert('يرجى إضافة قطعة واحدة على الأقل');
 
@@ -5266,6 +5275,29 @@ const App: React.FC = () => {
         isZeroBalance: Number(preCheckFinishedSub.items_remaining || 0) <= 0
       });
       return;
+    }
+
+    const isPayingBySub = !newOrder.is_free && newOrder.payment_method === 'Subscription' && useSubscription;
+    if (!skipExceedsSubAlert && preCheckActiveSub && isPayingBySub) {
+      const activePkg = subscriptionPackages.find(p => p.id === preCheckActiveSub.package_id);
+      const isMoney = isMonetaryPackage(activePkg);
+      const remaining = roundCurrency(Number(preCheckActiveSub.items_remaining || 0));
+      const needed = isMoney
+        ? roundCurrency(currentTotal)
+        : newOrder.items.reduce((acc, i) => acc + i.quantity, 0);
+
+      if (needed > remaining) {
+        setShowExceedsSubAlert({
+          customerName: newOrder.customer_name,
+          customerPhone: newOrder.customer_phone,
+          packageName: activePkg?.name || 'باقة الاشتراك',
+          remaining,
+          needed,
+          difference: roundCurrency(needed - remaining),
+          isMonetary: isMoney
+        });
+        return;
+      }
     }
 
     if (isSubmittingOrderRef.current) {
@@ -7795,9 +7827,6 @@ const App: React.FC = () => {
                     if (sub) {
                       const subPkg = subscriptionPackages.find(p => p.id === sub.package_id);
                       const isMoney = isMonetaryPackage(subPkg);
-                      const exceedsBalance = useSubscription && (isMoney
-                        ? currentTotal > Number(sub.items_remaining || 0)
-                        : newOrder.items.reduce((acc, i) => acc + i.quantity, 0) > Number(sub.items_remaining || 0));
                       return (
                         <div className="p-3.5 bg-emerald-50/80 rounded-2xl border border-emerald-200/80 space-y-2.5">
                           <div className="flex items-center justify-between">
@@ -7817,12 +7846,6 @@ const App: React.FC = () => {
                               <span>ينتهي: {safeFormatDate(sub.expiry_date)}</span>
                             </div>
                           </div>
-                          {exceedsBalance && (
-                            <div className="p-2 bg-amber-100/90 border border-amber-300 rounded-xl text-[11px] font-black text-amber-900 flex items-center gap-1.5">
-                              <AlertTriangle size={14} className="text-amber-700 shrink-0" />
-                              <span>الطلب أكبر من المتبقي في الباقة — سيصبح الرصيد 0 ويخرج العميل من الباقة</span>
-                            </div>
-                          )}
                           <div className="flex items-center gap-1.5 p-1 bg-white/80 rounded-xl border border-emerald-200/60 text-xs">
                             <button
                               type="button"
@@ -8212,9 +8235,29 @@ const App: React.FC = () => {
                   )}
                 </div>
 
+                {(() => {
+                  const checkoutSub = getCustomerSubscription(newOrder.customer_phone);
+                  if (!checkoutSub || !useSubscription || newOrder.is_free || newOrder.payment_method !== 'Subscription') return null;
+                  const checkoutPkg = subscriptionPackages.find(p => p.id === checkoutSub.package_id);
+                  const isMoney = isMonetaryPackage(checkoutPkg);
+                  const remaining = roundCurrency(Number(checkoutSub.items_remaining || 0));
+                  const needed = isMoney ? roundCurrency(currentTotal) : newOrder.items.reduce((acc, i) => acc + i.quantity, 0);
+                  if (needed <= remaining) return null;
+                  const unit = isMoney ? 'ر.س' : 'قطعة';
+                  return (
+                    <div className="px-3.5 py-2.5 bg-amber-500/20 border border-amber-400/50 rounded-xl flex items-center justify-between gap-2 text-amber-200 text-xs font-black">
+                      <div className="flex items-center gap-1.5">
+                        <AlertTriangle size={15} className="text-amber-300 shrink-0" />
+                        <span>رصيد الباقة لا يكفي (المتبقي {formatSubValue(remaining)} {unit})</span>
+                      </div>
+                      <span className="font-mono text-amber-100 shrink-0">الفرق: {formatSubValue(needed - remaining)} {unit}</span>
+                    </div>
+                  );
+                })()}
+
                 <button 
                   disabled={loading || (newOrder.items.length === 0 && newOrder.custom_adjustment === 0)} 
-                  onClick={() => handleCreateOrder(false)} 
+                  onClick={() => handleCreateOrder(false, false)} 
                   className="w-full bg-white text-indigo-950 py-3.5 rounded-2xl font-black text-base hover:bg-indigo-50 active:scale-98 transition-all flex items-center justify-center gap-2.5 shadow-lg disabled:opacity-30 disabled:cursor-not-allowed cursor-pointer"
                 >
                   {loading ? <Loader2 className="animate-spin" size={20} /> : <><Printer size={20} className="text-indigo-600" /> حفظ وطباعة الفاتورة</>}
@@ -14508,6 +14551,87 @@ const App: React.FC = () => {
         }}
       />
 
+      {/* Exceeds Subscription Balance Confirmation Modal */}
+      {showExceedsSubAlert && (
+        <div className="fixed inset-0 bg-slate-900/70 backdrop-blur-md flex items-center justify-center z-[270] p-4 text-right" dir="rtl">
+          <div className="bg-white rounded-[2.5rem] w-full max-w-md p-8 shadow-2xl border-2 border-amber-200 animate-in zoom-in-95 space-y-5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-12 h-12 rounded-2xl bg-amber-100 text-amber-600 flex items-center justify-center shrink-0">
+                  <AlertTriangle size={24} />
+                </div>
+                <div>
+                  <h3 className="text-lg font-black text-slate-900">رصيد الباقة لا يكفي للطلب</h3>
+                  <p className="text-xs font-bold text-amber-700">{showExceedsSubAlert.customerName} • {showExceedsSubAlert.packageName}</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowExceedsSubAlert(null)}
+                className="p-2 bg-slate-100 rounded-xl text-slate-500 hover:text-red-500 transition-all"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            {(() => {
+              const unit = showExceedsSubAlert.isMonetary ? 'ر.س' : 'قطعة';
+              return (
+                <div className="grid grid-cols-3 gap-2 text-center">
+                  <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-2xl">
+                    <span className="block text-[10px] font-bold text-emerald-700 mb-1">المتبقي بالباقة</span>
+                    <span className="font-mono text-sm font-black text-emerald-900">{formatSubValue(showExceedsSubAlert.remaining)} {unit}</span>
+                  </div>
+                  <div className="p-3 bg-slate-50 border border-slate-200 rounded-2xl">
+                    <span className="block text-[10px] font-bold text-slate-500 mb-1">مطلوب للطلب</span>
+                    <span className="font-mono text-sm font-black text-slate-900">{formatSubValue(showExceedsSubAlert.needed)} {unit}</span>
+                  </div>
+                  <div className="p-3 bg-red-50 border border-red-200 rounded-2xl">
+                    <span className="block text-[10px] font-bold text-red-700 mb-1">الفرق المتبقي</span>
+                    <span className="font-mono text-sm font-black text-red-700">{formatSubValue(showExceedsSubAlert.difference)} {unit}</span>
+                  </div>
+                </div>
+              );
+            })()}
+
+            <div className="p-4 bg-amber-50 border border-amber-200 rounded-2xl text-xs font-bold text-amber-950 leading-relaxed">
+              عند المتابعة بالخصم من الباقة سيصبح الرصيد المتبقي <strong>0</strong> ويخرج العميل من الباقة، ويحتاج لإعادة الاشتراك في الطلبات القادمة.
+            </div>
+
+            <div className="flex flex-col gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowExceedsSubAlert(null);
+                  handleCreateOrder(true, true);
+                }}
+                className="w-full py-3.5 bg-amber-600 hover:bg-amber-700 text-white rounded-2xl font-black text-sm transition-all shadow-lg shadow-amber-100 cursor-pointer"
+              >
+                متابعة وحفظ الطلب (تصفير الباقة)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowExceedsSubAlert(null);
+                  setUseSubscription(false);
+                  setNewOrder(prev => ({ ...prev, payment_method: 'Cash', is_paid: true }));
+                }}
+                className="w-full py-3 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-2xl font-black text-xs transition-all cursor-pointer"
+              >
+                تغيير إلى دفع خارجي (كاش / شبكة)
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowExceedsSubAlert(null)}
+                className="w-full py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-2xl font-black text-xs transition-all cursor-pointer"
+              >
+                رجوع لتعديل الطلب
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Finished Subscription Alert Modal */}
       {showFinishedSubAlert && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-md flex items-center justify-center z-[260] p-4 text-right" dir="rtl">
@@ -14553,7 +14677,7 @@ const App: React.FC = () => {
                 type="button"
                 onClick={() => {
                   setShowFinishedSubAlert(null);
-                  handleCreateOrder(true);
+                  handleCreateOrder(true, true);
                 }}
                 className="w-full py-3.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-2xl font-black text-xs transition-all"
               >
